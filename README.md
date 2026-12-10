@@ -151,6 +151,23 @@ two facing pages is sent as two halves so small print stays readable.
 
 ## Using it
 
+- **Click a warning on the site (the ⚠ in a bucket) and Claude starts on it
+  by itself.** The panel recognises the warning that opened, sends Claude
+  that warning with the site's guidance for it, the bucket's groups and
+  records, and the scans of the pages the warning names and the pages of the
+  people it involves. No screenshots, no button to press. Clicking a warning
+  that already has an answer shows that earlier answer instead of asking
+  again (press **Ask again** for a fresh look).
+- If those pages do not settle it (a family list on the page before, an entry
+  cut off at the bottom of a scan), Claude asks for the page it needs and the
+  app fetches and sends it straight away, up to twice per question. The panel
+  shows "Fetched page 13 for Claude" when this happens.
+- Each warning in the panel also has its own **Ask** button, for asking about
+  one warning without clicking it on the site.
+- Both can be switched off in the settings ("Ask Claude as soon as I click a
+  warning on the site", "Let Claude fetch the other pages it needs without
+  asking me"). With the first off, clicking a warning ticks it and its pages
+  in the panel, ready for you to press Ask.
 - Open a bucket in a merge review. The panel shows the bucket, the warnings
   the site raises on it, and the pages its records come from. Warnings that
   are still open are ticked, and so are the pages they name; a green dot marks
@@ -163,8 +180,10 @@ two facing pages is sent as two halves so small print stays readable.
   ask follow-ups underneath, or press Stop.
 - The answer starts with the verdict and the button to press, then what each
   page prints, what went wrong, and the steps to take on the site.
-- When Claude asks for another page, type its number in **+ pages** beside the
+- To send another page yourself, type its number in **+ pages** beside the
   follow-up box and press Send: the scan goes into the same conversation.
+  When Claude has already asked twice for more pages, a **Send** button
+  appears under its answer for the pages it still wants.
 - Claude keeps short notes about each book (who a person is, a way the book
   keeps being misread) and gets them back with every later question about that
   book, so it does not start from nothing in the next bucket. New notes show
@@ -194,7 +213,8 @@ two facing pages is sent as two halves so small print stays readable.
   `%LOCALAPPDATA%\booktotree-review` for the session and cleared when the
   window closes.
 - What goes to Claude is what you used to paste by hand: the bucket and the
-  page scans.
+  page scans. To recognise a clicked warning, the panel reads the text on the
+  site's screen; it does not click or type anything there.
 
 ## Files
 

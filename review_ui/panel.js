@@ -23,6 +23,8 @@
     settings: null,
     lastAsk: null,
     asking: false,
+    pastNotice: null,     // {keys, at}: a clicked warning that was answered before
+    autoAsked: new Set(), // warning sets already asked about by a click in this bucket
   };
 
   async function api(path, body) {
@@ -125,6 +127,7 @@
       const doc = siteDoc();
       if (doc && !doc.getElementById("app") && !retried) { retried = true; site.src = "/"; return; }   // a page that is not the console
       try { site.contentWindow.addEventListener("keydown", onKey); } catch (e) {}
+      watchWarningClicks();
     });
     site.src = path;
     setInterval(() => {
@@ -136,6 +139,78 @@
       try { dark = localStorage.getItem("b2t.reviewTheme.v1") === "dark"; } catch (e) {}
       document.documentElement.dataset.theme = dark ? "dark" : "light";
     }, 1500);
+  }
+
+  // ------------------------------------------- warnings clicked on the site
+  // When a warning opens on the site (its popover), the panel recognises it by
+  // its text and asks Claude about it straight away, with its pages. Nothing on
+  // the site is changed: the panel only reads what is on screen.
+  const norm = (s) => String(s || "").toLowerCase().replace(/\s+/g, " ").trim();
+  function onScreenFindings() {
+    const b = S.bucket, doc = siteDoc(), out = [];
+    if (!b || !doc || !doc.body) return out;
+    let text = "";
+    try { text = norm(doc.body.innerText); } catch (e) { return out; }
+    b.findings.forEach((f) => {
+      const t = norm(f.text), cut = t.slice(0, 70);
+      if (cut.length >= 16 && text.includes(cut)) out.push(f.key);
+    });
+    if (!out.length) {     // no text match: fall back on a warning title that only one open warning has
+      b.findings.filter((f) => !f.marked).forEach((f) => {
+        const same = b.findings.filter((g) => !g.marked && g.title === f.title);
+        if (same.length === 1 && f.title.length >= 8 && text.includes(norm(f.title))) out.push(f.key);
+      });
+    }
+    return out;
+  }
+  let watchedDoc = null;
+  function watchWarningClicks() {
+    const doc = siteDoc();
+    if (!doc || doc === watchedDoc) return;
+    watchedDoc = doc;
+    let before = [];
+    doc.addEventListener("pointerdown", () => { before = onScreenFindings(); }, true);
+    doc.addEventListener("click", () => {
+      const was = before.slice();
+      [250, 800].forEach((ms) => setTimeout(() => warningsAppeared(was), ms));
+    }, true);
+  }
+  let lastAppeared = "";
+  function warningsAppeared(was) {
+    const now = onScreenFindings().filter((k) => !was.includes(k));
+    if (!now.length) return;
+    const sig = S.bucketId + "|" + now.slice().sort().join(",");
+    if (sig === lastAppeared) return;        // the second look found the same thing
+    lastAppeared = sig;
+    askFindings(now, true);
+  }
+
+  function sameKeys(a, b) { return a.length === b.length && a.every((k) => b.includes(k)); }
+  function askFindings(keys, fromClick) {
+    const b = S.bucket, t = S.ticks, max = (S.ctx && S.ctx.maxPages) || 10;
+    if (!b) return;
+    const found = b.findings.filter((f) => keys.includes(f.key));
+    if (!found.length) return;
+    keys = found.map((f) => f.key);
+    const pages = [];
+    found.forEach((f) => f.pages.concat(f.morePages || []).forEach((p) => { if (!pages.includes(p)) pages.push(p); }));
+    t.findings = new Set(keys); t.pages = new Set(pages.slice(0, max)); t.touched = true;
+    S.pastNotice = null;
+    const auto = !S.settings || S.settings.auto_ask !== false;
+    if (fromClick) {
+      if (document.body.classList.contains("collapsed")) setCollapsed(false);
+      const sig = keys.slice().sort().join(",");
+      const busy = S.chat && S.chat.status === "working" && chatIsAbout(b) && S.lastAsk && sameKeys(S.lastAsk.findings || [], keys);
+      if (busy || S.autoAsked.has(sig)) { renderContext(); return; }
+      const past = (b.past || []).find((p) => (p.findings || []).some((k) => keys.includes(k)));
+      if (past || !auto) {
+        S.pastNotice = past ? { keys, at: past.at } : null;
+        S.expanded = true; renderContext(); return;
+      }
+      S.autoAsked.add(sig);
+    }
+    sendAsk({ bucket: { book: b.book, key: b.key }, findings: keys, pages: [...t.pages].sort((a, c) => a - c),
+      question: fromClick ? "" : ($("note") ? $("note").value : S.note), selection: siteSelection(), screen: "" }, true);
   }
 
   // ------------------------------------------------------ the bucket card
@@ -190,6 +265,12 @@
     } else {
       box.append(el("div", { class: "ctx-title" }, [el("b", { text: b.name }), el("span", { class: "ctx-sub", text: plural(b.count, "record") + " in " + plural(b.groups, "group") })]));
       box.append(el("div", { class: "ctx-sub", text: b.bookTitle }));
+      if (S.pastNotice) {
+        box.append(el("div", { class: "notice" }, [
+          el("span", { text: "You asked about this warning on " + S.pastNotice.at + ". The answer is under Earlier answers below." }),
+          el("button", { text: "Ask again", onclick: () => askFindings(S.pastNotice.keys, false) }),
+        ]));
+      }
       if (b.findings.length) {
         box.append(el("div", { class: "ctx-label" }, ["Warnings", el("span", { class: "count", text: t.findings.size + " of " + b.findings.length + " ticked" })]));
         b.findings.forEach((f) => {
@@ -201,6 +282,8 @@
               el("div", { class: "f-text", text: f.text }),
               el("div", { class: "f-meta", text: [f.pages.length ? "Pages " + f.pages.join(", ") : "", f.marked ? "already marked" : "", f.informational ? "for information" : "", !f.direct ? "raised on a related person" : ""].filter(Boolean).join(" · ") }),
             ]),
+            el("button", { class: "f-ask", text: "Ask", title: "Ask Claude about just this warning, with its pages", disabled: !(S.ctx && S.ctx.claude),
+              onclick: (e) => { e.preventDefault(); e.stopPropagation(); askFindings([f.key], false); } }),
           ]);
           box.append(row);
         });
@@ -245,8 +328,8 @@
     const why = tooMany ? "Untick some pages: at most " + max + " go in one question." : working ? "Claude is working…" : b && !t.pages.size ? "No pages ticked: Claude will only see the records." : nothing ? "" : "";
     foot.append(el("div", { class: "ask-row" }, [button, el("span", { class: "why", text: why })]));
     if (b && b.past && b.past.length) {
-      const past = el("details", { class: "past" }, [el("summary", { text: "Earlier answers for this bucket (" + b.past.length + ")" })]);
-      b.past.forEach((p) => past.append(el("div", { class: "past-item" }, [
+      const past = el("details", { class: "past", open: !!S.pastNotice }, [el("summary", { text: "Earlier answers for this bucket (" + b.past.length + ")" })]);
+      b.past.forEach((p) => past.append(el("div", { class: "past-item" + (S.pastNotice && (p.findings || []).some((k) => S.pastNotice.keys.includes(k)) ? " hit" : "") }, [
         el("div", { class: "past-when", text: p.at + (p.pages && p.pages.length ? " · pages " + p.pages.join(", ") : "") + (p.question ? " · " + p.question : "") }),
         el("div", { class: "answer", html: markdown(p.answer) }),
       ])));
@@ -268,9 +351,14 @@
         S.ticks.findings.forEach((k) => { if (!keys.has(k)) S.ticks.findings.delete(k); });
       } else {
         defaultTicks();
+        S.pastNotice = null; S.autoAsked = new Set(); lastAppeared = "";
         S.expanded = !(chatIsAbout(S.bucket) && S.chat.turns.length);
       }
       renderContext();
+      if (!keepTicks && S.bucket) {   // a warning already open when the bucket finished loading
+        const open = onScreenFindings();
+        if (open.length) warningsAppeared([]);
+      }
     } catch (e) { S.bucketLoading = false; S.bucketError = String(e.message || e); renderContext(); }
   }
 
@@ -283,6 +371,10 @@
     if (!chat) return;
     if (chat.about) box.append(el("div", { class: "thread-about", text: "About " + chat.about.name }));
     chat.turns.forEach((turn) => {
+      if (turn.role === "user" && turn.auto) {
+        box.append(el("div", { class: "turn auto", text: "Fetched " + (turn.pages && turn.pages.length > 1 ? "pages " : "page ") + (turn.pages || []).join(", ") + " for Claude" }));
+        return;
+      }
       if (turn.role === "user") {
         const meta = [turn.findings && turn.findings.length ? plural(turn.findings.length, "warning") : "", turn.pages && turn.pages.length ? "pages " + turn.pages.join(", ") : ""].filter(Boolean).join(" · ");
         box.append(el("div", { class: "turn user" }, [el("div", { class: "bubble", text: turn.text }), meta ? el("div", { class: "meta", text: meta }) : null]));
@@ -294,7 +386,14 @@
             el("div", { class: "kept-label", text: "Remembered for this book" }),
             el("ul", {}, turn.notes.map((n) => el("li", { text: n }))),
           ]) : null,
-          turn.done ? el("div", { class: "meta" }, [copy, el("span", { text: [turn.stopped ? "stopped" : "", turn.seconds ? turn.seconds + " s" : ""].filter(Boolean).join(" · ") })]) : null,
+          turn.wants && turn.wants.length ? el("div", { class: "wants" }, [
+            el("span", { text: "Claude wants " + (turn.wants.length > 1 ? "pages " : "page ") + turn.wants.join(", ") + ". " }),
+            el("button", { text: "Send " + (turn.wants.length > 1 ? "them" : "it"), disabled: chat.status === "working", onclick: async () => {
+              const reply = await api("/say", { text: "", pages: turn.wants });
+              if (reply.chat) { S.chatSig = ""; setChat(reply.chat); }
+            } }),
+          ]) : null,
+          turn.done ? el("div", { class: "meta" }, [copy, el("span", { text: [turn.stopped ? "stopped" : "", turn.fetching ? "asked for " + (turn.fetching.length > 1 ? "pages " : "page ") + turn.fetching.join(", ") : "", turn.seconds ? turn.seconds + " s" : ""].filter(Boolean).join(" · ") })]) : null,
         ]));
       }
     });
@@ -336,8 +435,9 @@
   }
   async function pollChat() { try { setChat((await api("/chat")).chat); } catch (e) { chatTimer = setTimeout(pollChat, 1500); } }
 
-  async function sendAsk(request) {
+  async function sendAsk(request, replace) {
     if (S.asking) return;
+    if (replace && S.chat && S.chat.status === "working") { try { await api("/stop", {}); } catch (e) {} }
     S.asking = true; S.lastAsk = request; S.expanded = false;
     renderContext();
     try {
@@ -369,6 +469,8 @@
     fill($("set-model"), reply.models, reply.settings.model, { sonnet: "Sonnet (faster)", opus: "Opus (recommended)", fable: "Fable (most capable, uses more of your limit)", haiku: "Haiku (fastest)" });
     fill($("set-effort"), reply.efforts, reply.settings.effort, { "": "Default", low: "Low (quicker)", medium: "Medium", high: "High", xhigh: "Extra high (slower)" });
     $("set-split").checked = reply.settings.split_spreads;
+    $("set-auto").checked = reply.settings.auto_ask !== false;
+    $("set-autopages").checked = reply.settings.auto_pages !== false;
     $("set-instructions").value = reply.instructions;
     $("set-note").textContent = reply.isDefault ? "These are the built-in instructions." : "These are your own instructions.";
     showNotes(reply.notes);
@@ -382,7 +484,7 @@
     $("set-notes-hint").textContent = "For " + notes.title + ". Claude adds a line here when a bucket settles who someone is or shows a way this book keeps being misread, and gets these lines with every later question about the book. One note per line. Correct or delete any that are wrong, then Save.";
   }
   async function saveSettings(reset) {
-    const body = { model: $("set-model").value, effort: $("set-effort").value, split_spreads: $("set-split").checked, instructions: $("set-instructions").value, reset: !!reset };
+    const body = { model: $("set-model").value, effort: $("set-effort").value, split_spreads: $("set-split").checked, auto_ask: $("set-auto").checked, auto_pages: $("set-autopages").checked, instructions: $("set-instructions").value, reset: !!reset };
     if (S.notesBook) body.notes = { book: S.notesBook, text: $("set-notes").value };
     const reply = await api("/settings", body);
     S.settings = reply.settings;

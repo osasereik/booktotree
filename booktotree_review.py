@@ -2,9 +2,9 @@
 
 Run it (or double-click booktotree_review.bat) and a window opens with the
 real Review Console on the left and a Claude panel on the right. Open a bucket
-in a merge review, press "Ask Claude", and Claude is sent that bucket's
-records, the warnings the site raises on it and the page scans you ticked -
-the things you used to screenshot and paste by hand.
+in a merge review and click a warning: Claude is sent that warning, the
+bucket's records and the page scans it names - the things you used to
+screenshot and paste by hand - and fetches any other page it needs itself.
 
 How it works
     The window shows the site through a small pass-through on this computer
@@ -59,8 +59,12 @@ NOTES_DIR = os.path.join(DATA_DIR, "book_notes")    # what Claude learned about 
 
 MODELS = ("sonnet", "opus", "fable", "haiku")
 EFFORTS = ("", "low", "medium", "high", "xhigh")
-DEFAULTS = {"model": "opus", "effort": "", "split_spreads": True, "panel_width": 430}
+DEFAULTS = {"model": "opus", "effort": "", "split_spreads": True, "panel_width": 430, "auto_ask": True,
+            "auto_pages": True}
 MAX_PAGES = 10          # page scans in one question
+AUTO_PAGE_ROUNDS = 2    # times Claude may fetch more pages on its own in one conversation
+MAX_SENT_PAGES = 18     # page scans in one conversation, all told
+NEED_PAGES = re.compile(r"(?im)^[ \t>*_-]*NEED[ \t]+PAGES?[*_]*[ \t]*:[*_]*[ \t]*([0-9][0-9,;\s]*?(?:and[ \t]+\d+)?)[ \t*_.]*$")
 MAX_EDGE = 2000         # longest side of a scan sent to Claude, in pixels
 SPREAD_RATIO = 1.25     # wider than this is two book pages side by side
 SCAN_HOSTS = (".amazonaws.com",)
@@ -147,6 +151,40 @@ marriage. Check which person the note belongs to.
 on the page, usually mean a misprinted digit in the book.
 - A parent named only in a note ("Father: Ted Smith") gets matched to a person \
 of that name in the family who cannot be the parent.
+- A child's mother taken from the wrong family-list heading. Books print \
+"children of X and wife A" and then "children of X and wife B"; check which \
+heading the child sits under.
+- A placeholder such as "Unknown (?) Bailey" made into a person. The field \
+should be left blank.
+- A pedigree chart read as names only. In a chart the upper branch is the \
+father and the lower branch the mother.
+
+DECIDING EACH KIND OF WARNING
+- "Same name twice in one family": find the parent's numbered family list. The \
+name printed ONCE and the other record is that child's own entry: join them. \
+Printed twice, numbered apart, or one marked died young, unmarried or infant: \
+two people. The list not on the pages, or not settling it: ask for the page, \
+and if it still does not settle it, leave it.
+- "Two sets of parents": usually one person whose bracketed ancestor line was \
+read as a parent. Don't split; star the parents the family list gives. \
+Adoptive parents are the ones the book lists the child under; mention a birth \
+parent named in a note.
+- "Impossible dates across generations": find which link in the chain is wrong \
+(usually a namesake from another generation) and fix that parent with the star.
+- "Records that disagree" on a date: first make the dates comparable ("July \
+1836" = "7/1836"; a year alone agrees with a fuller date in that year). If the \
+book gives two values and says which it prefers, star that one. Split only \
+when the values belong to different people.
+- "A date that is unlikely" between siblings: look for "Adopted", "twin" or a \
+different parent first. Plausible and printed the same way everywhere: OK \
+button. Impossible, or children listed out of birth order: misprint.
+- "A very large family" or many spouses: count the book's "married (1) ... \
+(n)". All real and distinct: OK button. Names from source notes: remove them.
+- "Christened as an adult" or "married before 12": if the christening came \
+from temple ordinance data, say to clear that christening date.
+- "Couple recorded as the same sex": usually a spouse of someone else (a \
+wife's other husband) attached to the wrong person.
+Remember that a wrong join is hard to undo: when in doubt, don't join.
 
 HOW TO WRITE THE ANSWER
 - First line: the verdict and the button, for example "One person with one \
@@ -194,8 +232,9 @@ def read_settings():
         out["model"] = saved["model"]
     if saved.get("effort") in EFFORTS:
         out["effort"] = saved["effort"]
-    if isinstance(saved.get("split_spreads"), bool):
-        out["split_spreads"] = saved["split_spreads"]
+    for flag in ("split_spreads", "auto_ask", "auto_pages"):
+        if isinstance(saved.get(flag), bool):
+            out[flag] = saved[flag]
     if isinstance(saved.get("panel_width"), int):
         out["panel_width"] = max(320, min(900, saved["panel_width"]))
     return out
@@ -423,6 +462,22 @@ def bucket_findings(detail, report):
     return out
 
 
+def finding_pages(finding, bucket_pages=()):
+    """The pages to read for one warning: the ones it names first, then the
+    pages of the people it involves, then (if few) the bucket's own pages."""
+    out = []
+    for p in list(finding.get("pages") or []) + [x for person in finding.get("people") or []
+                                                  for x in person.get("pages") or []]:
+        if isinstance(p, int) and not isinstance(p, bool) and p > 0 and p not in out:
+            out.append(p)
+    for p in bucket_pages:
+        if len(out) >= 4:
+            break
+        if p not in out:
+            out.append(p)
+    return out[:MAX_PAGES]
+
+
 def bucket_summary(opened):
     """What the panel shows for the open bucket."""
     book, key, token, role = opened["book"], opened["key"], opened["token"], opened["role"]
@@ -436,7 +491,8 @@ def bucket_summary(opened):
         "name": detail.get("name") or key, "count": detail.get("count") or len(detail.get("records") or []),
         "groups": len(detail.get("groups") or []), "pages": pages,
         "viewed": SEEN.pages_since(book, opened.get("at") or 0),
-        "findings": [{k: f[k] for k in ("key", "title", "text", "pages", "marked", "direct", "informational")}
+        "findings": [dict({k: f[k] for k in ("key", "title", "text", "pages", "marked", "direct", "informational")},
+                          morePages=finding_pages(f, pages)[len(f["pages"]):])
                      for f in findings],
         "at": opened.get("at"),
     }
@@ -617,17 +673,33 @@ def describe_bucket(summary, detail, findings, chosen, pages_sent, selection, qu
                          "%s as %s of %s" % (p.get("parentName") or p.get("parent"), p.get("role") or "parent",
                                              p.get("childName") or p.get("child")) for p in list(inferred)[:12]))
         lines.append("")
-    if pages_sent:
-        lines.append("PAGE SCANS attached above: %s." % ", ".join("page %d" % p for p in pages_sent))
-    else:
-        lines.append("No page scans were attached. Say which pages you need to see.")
+    lines.append(pages_line(pages_sent))
     if selection:
         lines += ["", "The reviewer highlighted this on screen: \"%s\"" % selection.strip()[:2000]]
     lines += ["", notes_text(notes)]
+    if not question.strip() and len(picked) == 1:
+        question = ("I clicked this warning. Read the scans and tell me what to do about it, and whether the "
+                    "groups in this bucket are right.")
     lines += ["", "REVIEWER'S QUESTION: " + (question.strip() or (
         "Check this bucket against the scans. Are the groups right, and what should I do about %s?"
         % ("each warning" if picked else "it")))]
     return "\n".join(lines)
+
+
+def pages_line(pages_sent):
+    """What was attached, and how Claude can get more pages without the
+    reviewer having to send them."""
+    sent = ("PAGE SCANS attached above: %s. " % ", ".join("page %d" % p for p in pages_sent)
+            if pages_sent else "No page scans were attached. ")
+    return sent + (
+        "Page numbers are the site's scan numbers (the p.N on READ PAGE buttons); one scan usually holds two "
+        "facing book pages, so an entry that runs over a page break continues on the next scan number. "
+        "If a page you have not been sent would settle the question (the parent's family list, the rest of an "
+        "entry cut off at the bottom of a scan, a person's own entry), give a short provisional answer and end "
+        "with a line of its own reading exactly \"NEED PAGES: \" and the scan numbers, for example "
+        "\"NEED PAGES: 35, 36\". The app fetches them and sends them to you straight away; the reviewer does not "
+        "have to do anything. Ask only for pages you need, at most %d at a time, and never for a page already "
+        "attached." % MAX_PAGES)
 
 
 def describe_screen(title, screen, pages_sent, selection, question, notes=None):
@@ -636,8 +708,7 @@ def describe_screen(title, screen, pages_sent, selection, question, notes=None):
         lines.append("Book: %s" % title)
     if screen:
         lines += ["What is on the reviewer's screen in the Review Console (text only):", screen.strip()[:6000], ""]
-    if pages_sent:
-        lines.append("PAGE SCANS attached above: %s." % ", ".join("page %d" % p for p in pages_sent))
+    lines.append(pages_line(pages_sent))
     if selection:
         lines += ["", "The reviewer highlighted this on screen: \"%s\"" % selection.strip()[:2000]]
     if notes is not None:
@@ -703,6 +774,9 @@ class Chat:
         self.preface = ""
         self.limit_note = None
         self.stderr_tail = []
+        self.sent_pages = []       # every page scan sent in this conversation
+        self.finding_keys = []     # the warnings the first question was about
+        self.auto_rounds = 0       # times Claude fetched pages on its own
 
     # -- state the panel reads
     def snapshot(self):
@@ -816,17 +890,34 @@ class Chat:
             if answer is None and event.get("result"):
                 self._append(str(event["result"]))
                 answer = self.turns[-1]
+            wanted = []
             if answer is not None:
                 answer["done"] = True
                 answer["seconds"] = round((event.get("duration_ms") or 0) / 1000.0, 1)
+                answer["text"], asked_for = take_need_pages(answer["text"])
                 if self.book:
                     answer["text"], notes = split_notes(answer["text"])
                     kept = add_notes(self.book, notes)
                     if kept:
                         answer["notes"] = kept
+                wanted = [p for p in asked_for if p not in self.sent_pages]
+                room = MAX_SENT_PAGES - len(self.sent_pages)
+                wanted = wanted[:max(0, min(MAX_PAGES, room))]
+                if wanted and not self.stopped and self.book and self.auto_rounds < AUTO_PAGE_ROUNDS \
+                        and read_settings().get("auto_pages"):
+                    answer["fetching"] = wanted
+                    self.auto_rounds += 1
+                elif asked_for:
+                    answer["wants"] = asked_for       # shown so the reviewer can send them by hand
+                    wanted = []
+                else:
+                    wanted = []
             self._touch(status="idle", stage="")
         if answer is not None:
             save_answer(self, answer)
+        if wanted:
+            self.say("Here %s you asked for. Give your full answer now, verdict first."
+                     % ("is the page" if len(wanted) == 1 else "are the pages"), wanted, auto=True)
 
     def _scans(self, book, pages, token, role, settings):
         """The content blocks for these pages' scans."""
@@ -876,6 +967,8 @@ class Chat:
                                    "bookTitle": summary["bookTitle"]})
             content = self._scans(book, pages, token, role, settings)
             chosen = set(request.get("findings") or [])
+            self.sent_pages = list(pages)
+            self.finding_keys = [f["key"] for f in findings if f["key"] in chosen]
             if opened:
                 text = describe_bucket(summary, detail, findings, chosen, pages, selection, question,
                                        inferred, notes_for(book, detail))
@@ -884,7 +977,8 @@ class Chat:
                 text = describe_screen(title, str(request.get("screen") or ""), pages, selection, question,
                                        notes_for(book) if book else None)
             content.append({"type": "text", "text": self.preface + text})
-            shown = question.strip() or ("Check this bucket" if opened else "What should I do here?")
+            shown = question.strip() or (("What should I do about this warning?" if len(self.finding_keys) == 1
+                                          else "Check this bucket") if opened else "What should I do here?")
             with _lock:
                 self.turns.append({"role": "user", "text": shown, "pages": pages,
                                    "findings": [f["text"] for f in findings if f["key"] in chosen]})
@@ -921,8 +1015,9 @@ class Chat:
                 self._fail(self.limit_note or ("Claude stopped unexpectedly. %s" % tail if tail
                                                else "Could not ask Claude: %s" % error))
 
-    def say(self, text, pages=()):
-        """A follow-up in the same conversation, with more page scans if asked."""
+    def say(self, text, pages=(), auto=False):
+        """A follow-up in the same conversation, with more page scans if asked.
+        `auto` marks pages Claude asked for itself, fetched without the reviewer."""
         text = (text or "").strip()
         pages = page_numbers(pages)
         if not text and not pages:
@@ -936,6 +1031,8 @@ class Chat:
             turn = {"role": "user", "text": text}
             if pages:
                 turn["pages"] = pages
+            if auto:
+                turn["auto"] = True
             self.turns.append(turn)
             self.status, self.error, self.stage, self.stopped = "working", None, "Waiting for Claude", False
             self.rev += 1
@@ -952,6 +1049,8 @@ class Chat:
                 token = (opened or {}).get("token") or SEEN.token
                 role = (opened or {}).get("role") if opened else SEEN.role
                 scans = self._scans(self.book, pages, token, role, read_settings())
+                with _lock:
+                    self.sent_pages += [p for p in pages if p not in self.sent_pages]
                 self._touch(stage="Waiting for Claude")
                 if self.stopped:
                     return
@@ -1089,6 +1188,19 @@ def split_notes(answer):
     return answer[:found.start()].rstrip(), notes[:NOTES_PER_ANSWER]
 
 
+def take_need_pages(answer):
+    """(the answer without its "NEED PAGES:" line, [the page numbers asked for])."""
+    pages = []
+    def keep(match):
+        for n in re.findall(r"\d+", match.group(1)):
+            n = int(n)
+            if 0 < n < 100000 and n not in pages:
+                pages.append(n)
+        return ""
+    text = NEED_PAGES.sub(keep, answer or "")
+    return re.sub(r"\n{3,}", "\n\n", text).rstrip(), pages
+
+
 def _words(text):
     return {w for w in re.findall(r"[a-z]{3,}", str(text).lower())}
 
@@ -1135,10 +1247,15 @@ def save_answer(chat, answer):
     if not chat.about:
         return
     with _lock:
-        question = next((t for t in reversed(chat.turns[:chat.turns.index(answer)]) if t["role"] == "user"), {})
+        question = next((t for t in reversed(chat.turns[:chat.turns.index(answer)])
+                         if t["role"] == "user" and not t.get("auto")), {})
         entry = {"at": time.strftime("%Y-%m-%d %H:%M"), "book": chat.about["book"], "key": chat.about["key"],
                  "name": chat.about["name"], "question": question.get("text") or "",
-                 "pages": question.get("pages") or [], "answer": answer["text"], "model": chat.model or ""}
+                 "pages": list(chat.sent_pages) or question.get("pages") or [], "answer": answer["text"],
+                 "model": chat.model or "",
+                 "findings": list(chat.finding_keys)}
+        if answer.get("fetching"):
+            return      # a stop on the way: the answer after the extra pages is the one to keep
     try:
         os.makedirs(DATA_DIR, exist_ok=True)
         with open(HISTORY_JSONL, "a", encoding="utf-8") as f:
@@ -1345,8 +1462,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 changes["model"] = data["model"]
             if data.get("effort") in EFFORTS:
                 changes["effort"] = data["effort"]
-            if isinstance(data.get("split_spreads"), bool):
-                changes["split_spreads"] = data["split_spreads"]
+            for flag in ("split_spreads", "auto_ask", "auto_pages"):
+                if isinstance(data.get(flag), bool):
+                    changes[flag] = data[flag]
             if isinstance(data.get("panel_width"), (int, float)):
                 changes["panel_width"] = int(data["panel_width"])
             settings = save_settings(changes)

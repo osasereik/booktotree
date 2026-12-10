@@ -44,6 +44,8 @@
         <label class="row">Thinking effort
           <select id="set-effort"></select>
         </label>
+        <label class="check"><input type="checkbox" id="set-auto"> Ask Claude as soon as I click a warning on the site</label>
+        <label class="check"><input type="checkbox" id="set-autopages"> Let Claude fetch the other pages it needs without asking me</label>
         <label class="check"><input type="checkbox" id="set-split"> Split double-page scans in two, so small print stays readable</label>
         <h2>Instructions for Claude</h2>
         <p class="hint">Sent with every question. Paste your own review rules here, for example the instructions from your Claude project.</p>
@@ -60,7 +62,7 @@
           <p class="hint" id="set-notes-hint"></p>
           <textarea id="set-notes" spellcheck="false"></textarea>
         </div>
-        <p class="hint">Claude answers through the Claude Code sign-in on this computer. It is sent the bucket's records, its warnings and the page scans you tick. The panel only reads from the Review Console; it cannot change anything there.</p>
+        <p class="hint">Claude answers through the Claude Code sign-in on this computer. It is sent the bucket's records, its warnings and the page scans you tick, and any further pages it asks for. The panel only reads from the Review Console; it cannot change anything there.</p>
       </div>
     </section>
   </aside>
