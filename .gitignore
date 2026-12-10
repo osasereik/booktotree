@@ -12,6 +12,9 @@ activity_log.txt
 site_status.json
 backups/
 *.damaged
+
+# The review window: your settings, instructions for Claude and past answers
+review_assistant/
 *.tmp
 
 # Python

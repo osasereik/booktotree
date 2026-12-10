@@ -1,0 +1,496 @@
+/* The Claude panel beside the Review Console. It watches which bucket is open
+   (the app on this computer tells it), lets you tick warnings and page scans,
+   and shows Claude's answer. It never changes anything on the site. */
+(function () {
+  "use strict";
+  const KEY = window.ASSISTANT_KEY;
+  const $ = (id) => document.getElementById(id);
+  const site = $("site");
+  const LAST_PATH = "b2tReview.lastPath", COLLAPSED = "b2tReview.collapsed";
+  const SHOWN_CHIPS = 16;
+
+  const S = {
+    ctx: null,            // what the app last reported
+    bucket: null,         // summary of the open bucket
+    bucketId: "",         // book + key + when it was opened
+    bucketSeq: -1,
+    bucketError: "",
+    bucketLoading: false,
+    ticks: { findings: new Set(), pages: new Set(), added: new Set(), touched: false, allChips: false },
+    note: "",
+    chat: null, chatSig: "",
+    expanded: true,       // the bucket card, once a conversation is on screen
+    settings: null,
+    lastAsk: null,
+    asking: false,
+  };
+
+  async function api(path, body) {
+    const options = { headers: { "X-Assistant-Key": KEY }, cache: "no-store" };
+    if (body !== undefined) {
+      options.method = "POST";
+      options.headers["Content-Type"] = "application/json";
+      options.body = JSON.stringify(body);
+    }
+    const reply = await fetch("/_assistant" + path, options);
+    if (!reply.ok) throw new Error("The app on this computer answered " + reply.status);
+    return reply.json();
+  }
+
+  // ---------------------------------------------------------- small helpers
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const plural = (n, one, many) => n + " " + (n === 1 ? one : many || one + "s");
+  function el(tag, attrs, children) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs || {})) {
+      if (k === "class") node.className = v;
+      else if (k === "text") node.textContent = v;
+      else if (k === "html") node.innerHTML = v;
+      else if (k.startsWith("on")) node.addEventListener(k.slice(2), v);
+      else if (v !== false && v != null) node.setAttribute(k, v === true ? "" : v);
+    }
+    for (const child of [].concat(children || [])) if (child) node.append(child);
+    return node;
+  }
+
+  // Markdown, as far as an answer needs it. Everything is escaped first.
+  function inline(text) {
+    let s = esc(text);
+    s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+    s = s.replace(/\*\*([^*]+?)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/(^|[\s(])\*([^*\s][^*]*?)\*(?=[\s).,;:!?]|$)/g, "$1<em>$2</em>");
+    s = s.replace(/(^|[\s(])_([^_\s][^_]*?)_(?=[\s).,;:!?]|$)/g, "$1<em>$2</em>");
+    return s;
+  }
+  function markdown(text) {
+    const lines = String(text).replace(/\r/g, "").split("\n");
+    const out = [];
+    let para = [], list = null;
+    const endPara = () => { if (para.length) { out.push("<p>" + para.map(inline).join("<br>") + "</p>"); para = []; } };
+    const endList = () => { if (list) { out.push("</" + list + ">"); list = null; } };
+    const cells = (row) => row.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (/^\s*```/.test(line)) {
+        endPara(); endList();
+        const code = [];
+        for (i++; i < lines.length && !/^\s*```/.test(lines[i]); i++) code.push(lines[i]);
+        out.push("<pre><code>" + esc(code.join("\n")) + "</code></pre>");
+        continue;
+      }
+      if (/^\s*\|.*\|\s*$/.test(line) && i + 1 < lines.length && /^\s*\|?[\s:|-]+\|[\s:|-]*$/.test(lines[i + 1]) && lines[i + 1].includes("-")) {
+        endPara(); endList();
+        let html = '<div class="table-wrap"><table><thead><tr>' + cells(line).map((c) => "<th>" + inline(c) + "</th>").join("") + "</tr></thead><tbody>";
+        for (i += 2; i < lines.length && /^\s*\|.*\|\s*$/.test(lines[i]); i++) html += "<tr>" + cells(lines[i]).map((c) => "<td>" + inline(c) + "</td>").join("") + "</tr>";
+        i--;
+        out.push(html + "</tbody></table></div>");
+        continue;
+      }
+      const heading = /^\s{0,3}(#{1,6})\s+(.*)$/.exec(line);
+      if (heading) { endPara(); endList(); out.push((heading[1].length <= 2 ? "<h3>" : "<h4>") + inline(heading[2].replace(/\s*#+\s*$/, "")) + (heading[1].length <= 2 ? "</h3>" : "</h4>")); continue; }
+      if (/^\s*([-*_])\s*(\1\s*){2,}$/.test(line)) { endPara(); endList(); out.push("<hr>"); continue; }
+      const item = /^(\s*)([-*•]|\d+[.)])\s+(.*)$/.exec(line);
+      if (item) {
+        endPara();
+        const ordered = /\d/.test(item[2]);
+        const depth = Math.min(2, Math.floor(item[1].replace(/\t/g, "  ").length / 2));
+        const kind = list || (ordered ? "ol" : "ul");
+        if (!list) { out.push("<" + kind + ">"); list = kind; }
+        const value = ordered && kind === "ol" && depth === 0 ? ' value="' + parseInt(item[2], 10) + '"' : "";
+        const cls = depth ? ' class="sub' + (depth > 1 ? "2" : "") + '"' : "";
+        out.push("<li" + cls + value + ">" + inline(item[3]) + "</li>");
+        continue;
+      }
+      if (/^\s*>\s?/.test(line)) { endPara(); endList(); out.push("<blockquote>" + inline(line.replace(/^\s*>\s?/, "")) + "</blockquote>"); continue; }
+      if (!line.trim()) { endPara(); endList(); continue; }
+      if (list && /^\s{2,}\S/.test(line)) { out[out.length - 1] = out[out.length - 1].replace(/<\/li>$/, " " + inline(line.trim()) + "</li>"); continue; }
+      endList();
+      para.push(line);
+    }
+    endPara(); endList();
+    return out.join("");
+  }
+
+  // ------------------------------------------------------------- the site
+  function siteDoc() { try { return site.contentDocument; } catch (e) { return null; } }
+  function siteSelection() { try { return String(site.contentWindow.getSelection() || "").trim().slice(0, 2000); } catch (e) { return ""; } }
+  function siteText() { try { return (siteDoc().body.innerText || "").replace(/\n{3,}/g, "\n\n").slice(0, 6000); } catch (e) { return ""; } }
+
+  function startSite() {
+    let path = "/";
+    try { path = localStorage.getItem(LAST_PATH) || "/"; } catch (e) {}
+    if (!path.startsWith("/") || path.startsWith("/_assistant")) path = "/";
+    let retried = false;
+    site.addEventListener("load", () => {
+      const doc = siteDoc();
+      if (doc && !doc.getElementById("app") && !retried) { retried = true; site.src = "/"; return; }   // a page that is not the console
+      try { site.contentWindow.addEventListener("keydown", onKey); } catch (e) {}
+    });
+    site.src = path;
+    setInterval(() => {
+      try {
+        const where = site.contentWindow.location;
+        if (where.origin === location.origin && !where.pathname.startsWith("/_assistant")) localStorage.setItem(LAST_PATH, where.pathname + where.search + where.hash);
+      } catch (e) {}
+      let dark = false;
+      try { dark = localStorage.getItem("b2t.reviewTheme.v1") === "dark"; } catch (e) {}
+      document.documentElement.dataset.theme = dark ? "dark" : "light";
+    }, 1500);
+  }
+
+  // ------------------------------------------------------ the bucket card
+  function defaultTicks() {
+    const b = S.bucket, t = S.ticks;
+    t.findings = new Set(); t.pages = new Set(); t.added = new Set(); t.touched = false; t.allChips = false;
+    if (!b) return;
+    let open = b.findings.filter((f) => !f.marked && !f.informational && f.direct);
+    if (!open.length) open = b.findings.filter((f) => !f.marked && !f.informational);
+    open.slice(0, 4).forEach((f) => t.findings.add(f.key));
+    defaultPages();
+  }
+  function defaultPages() {
+    const b = S.bucket, t = S.ticks, max = (S.ctx && S.ctx.maxPages) || 10;
+    if (!b || t.touched) return;
+    let pages = [];
+    b.findings.filter((f) => t.findings.has(f.key)).forEach((f) => f.pages.forEach((p) => { if (!pages.includes(p)) pages.push(p); }));
+    if (!pages.length) pages = b.pages.length <= 4 ? b.pages.slice() : (b.viewed || []).slice();
+    t.pages = new Set(pages.slice(0, max));
+  }
+  function candidatePages() {
+    const b = S.bucket, all = new Set(S.ticks.added);
+    if (b) { b.pages.forEach((p) => all.add(p)); b.findings.forEach((f) => f.pages.forEach((p) => all.add(p))); (b.viewed || []).forEach((p) => all.add(p)); }
+    S.ticks.pages.forEach((p) => all.add(p));
+    return [...all].sort((a, b2) => a - b2);
+  }
+  function chatIsAbout(b) { return !!(S.chat && S.chat.about && b && S.chat.about.book === b.book && S.chat.about.key === b.key); }
+
+  function renderContext() {
+    const box = $("ctx-scroll"), foot = $("ctx-foot"), b = S.bucket, t = S.ticks, max = (S.ctx && S.ctx.maxPages) || 10;
+    const old = $("note");
+    const typing = old && document.activeElement === old ? [old.selectionStart, old.selectionEnd] : null;
+    if (old) S.note = old.value;
+    box.textContent = ""; foot.textContent = "";
+    const hasThread = !!(S.chat && (S.chat.turns.length || S.chat.status !== "idle"));
+    document.body.classList.toggle("has-thread", hasThread);
+    $("context").classList.toggle("compact", hasThread && !S.expanded);
+    if (hasThread && !S.expanded) {
+      const label = b ? b.name + " · " + plural(t.findings.size, "warning") + ", " + plural(t.pages.size, "page") : "No bucket open";
+      foot.append(el("div", { class: "compact-line" }, [
+        el("span", { class: "grow", text: label, title: label }),
+        el("button", { text: b && !chatIsAbout(b) ? "Ask about this bucket" : "Ask again", onclick: () => { S.expanded = true; renderContext(); } }),
+      ]));
+      return;
+    }
+    if (S.bucketError) box.append(el("div", { class: "error", text: S.bucketError }));
+    if (!b) {
+      const signedIn = S.ctx && S.ctx.signedIn;
+      box.append(el("div", { class: "ctx-empty", text: S.bucketLoading ? "Reading the bucket…" : signedIn
+        ? "Open a bucket in a merge review and it appears here with its warnings and pages. You can also ask about whatever is on screen: type a question and add the page numbers Claude should see."
+        : "Sign in on the left. Then open a bucket in a merge review and it appears here with its warnings and pages." }));
+    } else {
+      box.append(el("div", { class: "ctx-title" }, [el("b", { text: b.name }), el("span", { class: "ctx-sub", text: plural(b.count, "record") + " in " + plural(b.groups, "group") })]));
+      box.append(el("div", { class: "ctx-sub", text: b.bookTitle }));
+      if (b.findings.length) {
+        box.append(el("div", { class: "ctx-label" }, ["Warnings", el("span", { class: "count", text: t.findings.size + " of " + b.findings.length + " ticked" })]));
+        b.findings.forEach((f) => {
+          const on = t.findings.has(f.key);
+          const row = el("label", { class: "finding" + (on ? " on" : "") + (f.marked ? " done" : "") }, [
+            el("input", { type: "checkbox", checked: on, onchange: (e) => { e.target.checked ? t.findings.add(f.key) : t.findings.delete(f.key); defaultPages(); renderContext(); } }),
+            el("div", {}, [
+              el("div", { class: "f-title", text: f.title }),
+              el("div", { class: "f-text", text: f.text }),
+              el("div", { class: "f-meta", text: [f.pages.length ? "Pages " + f.pages.join(", ") : "", f.marked ? "already marked" : "", f.informational ? "for information" : "", !f.direct ? "raised on a related person" : ""].filter(Boolean).join(" · ") }),
+            ]),
+          ]);
+          box.append(row);
+        });
+      } else {
+        box.append(el("div", { class: "ctx-label", text: "No warnings on this bucket" }));
+      }
+    }
+    // page scans
+    const pages = candidatePages();
+    if (b || (S.ctx && S.ctx.book)) {
+      box.append(el("div", { class: "ctx-label" }, ["Page scans to send", el("span", { class: "count", text: t.pages.size + " ticked" + (t.pages.size > max ? " (at most " + max + ")" : "") })]));
+      const chips = el("div", { class: "chips" });
+      const viewed = new Set((b && b.viewed) || []);
+      let shown = pages;
+      if (!t.allChips && pages.length > SHOWN_CHIPS) shown = pages.filter((p, i) => t.pages.has(p) || viewed.has(p) || i < SHOWN_CHIPS - t.pages.size);
+      shown.forEach((p) => chips.append(el("span", {
+        class: "chip" + (t.pages.has(p) ? " on" : "") + (viewed.has(p) ? " viewed" : ""), text: String(p), role: "button", tabindex: "0",
+        title: viewed.has(p) ? "Page " + p + " (you opened it in this bucket)" : "Page " + p,
+        onclick: () => { t.pages.has(p) ? t.pages.delete(p) : t.pages.add(p); t.touched = true; renderContext(); },
+        onkeydown: (e) => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); e.target.click(); } },
+      })));
+      if (shown.length < pages.length) chips.append(el("span", { class: "chip-more", text: "+" + (pages.length - shown.length) + " more", onclick: () => { t.allChips = true; renderContext(); } }));
+      chips.append(el("input", { class: "chip-add", type: "number", min: "1", placeholder: "+ page", title: "Add a page number and press Enter",
+        onkeydown: (e) => {
+          if (e.key !== "Enter") return;
+          e.preventDefault();
+          const n = parseInt(e.target.value, 10);
+          if (n > 0) { t.added.add(n); t.pages.add(n); t.touched = true; renderContext(); const add = document.querySelector(".chip-add"); if (add) add.focus(); }
+        } }));
+      box.append(chips);
+    }
+    const note = el("textarea", { id: "note", rows: "1", placeholder: b ? "Add a question or note for Claude (optional)" : "What do you want to ask?" });
+    note.value = S.note;
+    note.addEventListener("input", () => { S.note = note.value; });
+    note.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || !e.shiftKey && !b)) { e.preventDefault(); ask(); } });
+    foot.append(note);
+    if (typing) { note.focus(); try { note.setSelectionRange(typing[0], typing[1]); } catch (e) {} }
+    const working = S.asking || (S.chat && S.chat.status === "working");
+    const tooMany = t.pages.size > max;
+    const nothing = !b && !S.note.trim() && !t.pages.size;
+    const button = el("button", { class: "primary", id: "ask", text: b ? "Ask Claude about this bucket" : "Ask Claude", disabled: working || tooMany || !(S.ctx && S.ctx.claude), title: "Alt+A", onclick: ask });
+    const why = tooMany ? "Untick some pages: at most " + max + " go in one question." : working ? "Claude is working…" : b && !t.pages.size ? "No pages ticked: Claude will only see the records." : nothing ? "" : "";
+    foot.append(el("div", { class: "ask-row" }, [button, el("span", { class: "why", text: why })]));
+    if (b && b.past && b.past.length) {
+      const past = el("details", { class: "past" }, [el("summary", { text: "Earlier answers for this bucket (" + b.past.length + ")" })]);
+      b.past.forEach((p) => past.append(el("div", { class: "past-item" }, [
+        el("div", { class: "past-when", text: p.at + (p.pages && p.pages.length ? " · pages " + p.pages.join(", ") : "") + (p.question ? " · " + p.question : "") }),
+        el("div", { class: "answer", html: markdown(p.answer) }),
+      ])));
+      box.append(past);
+    }
+  }
+
+  async function loadBucket(keepTicks) {
+    S.bucketLoading = !S.bucket;
+    if (S.bucketLoading) renderContext();
+    try {
+      const reply = await api("/bucket");
+      S.bucketLoading = false;
+      if (reply.error) { S.bucketError = reply.error; if (!keepTicks) S.bucket = null; renderContext(); return; }
+      S.bucketError = "";
+      S.bucket = reply.bucket;
+      if (keepTicks && S.bucket) {
+        const keys = new Set(S.bucket.findings.map((f) => f.key));
+        S.ticks.findings.forEach((k) => { if (!keys.has(k)) S.ticks.findings.delete(k); });
+      } else {
+        defaultTicks();
+        S.expanded = !(chatIsAbout(S.bucket) && S.chat.turns.length);
+      }
+      renderContext();
+    } catch (e) { S.bucketLoading = false; S.bucketError = String(e.message || e); renderContext(); }
+  }
+
+  // ---------------------------------------------------- the conversation
+  function renderThread() {
+    const box = $("thread"), chat = S.chat;
+    const pinned = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+    box.textContent = "";
+    $("followup").hidden = !(chat && chat.turns.some((t) => t.role === "assistant"));
+    if (!chat) return;
+    if (chat.about) box.append(el("div", { class: "thread-about", text: "About " + chat.about.name }));
+    chat.turns.forEach((turn) => {
+      if (turn.role === "user") {
+        const meta = [turn.findings && turn.findings.length ? plural(turn.findings.length, "warning") : "", turn.pages && turn.pages.length ? "pages " + turn.pages.join(", ") : ""].filter(Boolean).join(" · ");
+        box.append(el("div", { class: "turn user" }, [el("div", { class: "bubble", text: turn.text }), meta ? el("div", { class: "meta", text: meta }) : null]));
+      } else {
+        const copy = el("button", { class: "link", text: "Copy", onclick: () => { navigator.clipboard.writeText(turn.text).then(() => { copy.textContent = "Copied"; setTimeout(() => { copy.textContent = "Copy"; }, 1200); }); } });
+        box.append(el("div", { class: "turn assistant" }, [
+          el("div", { class: "answer", html: markdown(turn.text) }),
+          turn.notes && turn.notes.length ? el("div", { class: "kept", title: "Sent along with later questions about this book. Edit them in Settings." }, [
+            el("div", { class: "kept-label", text: "Remembered for this book" }),
+            el("ul", {}, turn.notes.map((n) => el("li", { text: n }))),
+          ]) : null,
+          turn.done ? el("div", { class: "meta" }, [copy, el("span", { text: [turn.stopped ? "stopped" : "", turn.seconds ? turn.seconds + " s" : ""].filter(Boolean).join(" · ") })]) : null,
+        ]));
+      }
+    });
+    if (chat.status === "working") {
+      box.append(el("div", { class: "working" }, [
+        el("span", { class: "dots", html: "<span></span><span></span><span></span>" }),
+        el("span", { text: (chat.stage || "Working") + "…" }),
+        el("button", { class: "link", text: "Stop", onclick: async () => { const r = await api("/stop", {}); setChat(r.chat); } }),
+      ]));
+    }
+    if (chat.status === "error") {
+      box.append(el("div", { class: "error" }, [
+        el("div", { text: chat.error || "Something went wrong." }),
+        S.lastAsk ? el("button", { text: "Try again", onclick: () => sendAsk(S.lastAsk) }) : null,
+      ]));
+    }
+    if (pinned) box.scrollTop = box.scrollHeight;
+    $("followup-send").disabled = chat.status === "working";
+    $("model-tag").textContent = modelName();
+  }
+  function modelName() {
+    const live = S.chat && S.chat.model;
+    if (live) return live.replace(/^claude-/, "").replace(/-(\d+)-(\d+)$/, " $1.$2").replace(/-(\d+)$/, " $1");
+    return S.settings ? S.settings.model : "";
+  }
+
+  let chatTimer = null;
+  function setChat(chat) {
+    const sig = chat ? chat.id + ":" + chat.rev : "";
+    const changed = sig !== S.chatSig;
+    const wasWorking = S.chat && S.chat.status === "working";
+    S.chat = chat || null; S.chatSig = sig;
+    if (changed) renderThread();
+    const working = chat && chat.status === "working";
+    const threadNow = !!(chat && (chat.turns.length || chat.status !== "idle"));
+    if (wasWorking !== working || (changed && !chat) || threadNow !== document.body.classList.contains("has-thread")) renderContext();
+    clearTimeout(chatTimer);
+    if (working) chatTimer = setTimeout(pollChat, 350);
+  }
+  async function pollChat() { try { setChat((await api("/chat")).chat); } catch (e) { chatTimer = setTimeout(pollChat, 1500); } }
+
+  async function sendAsk(request) {
+    if (S.asking) return;
+    S.asking = true; S.lastAsk = request; S.expanded = false;
+    renderContext();
+    try {
+      const reply = await api("/ask", request);
+      if (reply.error) { S.bucketError = reply.error; S.expanded = true; }
+      else { S.bucketError = ""; S.note = ""; S.chatSig = ""; setChat(reply.chat); }
+    } catch (e) { S.bucketError = String(e.message || e); S.expanded = true; }
+    S.asking = false;
+    renderContext();
+    $("thread").scrollTop = $("thread").scrollHeight;
+  }
+  function ask() {
+    const b = S.bucket, t = S.ticks, max = (S.ctx && S.ctx.maxPages) || 10;
+    if (S.asking || (S.chat && S.chat.status === "working") || t.pages.size > max || !(S.ctx && S.ctx.claude)) return;
+    const note = $("note") ? $("note").value : S.note;
+    if (!b && !note.trim() && !t.pages.size) { if ($("note")) $("note").focus(); return; }
+    sendAsk({
+      bucket: b ? { book: b.book, key: b.key } : null,
+      findings: [...t.findings], pages: [...t.pages].sort((a, c) => a - c), question: note,
+      selection: siteSelection(), screen: b ? "" : siteText(),
+    });
+  }
+
+  // --------------------------------------------------------- the settings
+  async function openSettings() {
+    const reply = await api("/settings");
+    S.settings = reply.settings;
+    const fill = (select, values, current, names) => { select.textContent = ""; values.forEach((v) => select.append(el("option", { value: v, text: (names && names[v]) || v, selected: v === current }))); };
+    fill($("set-model"), reply.models, reply.settings.model, { sonnet: "Sonnet (faster)", opus: "Opus (recommended)", fable: "Fable (most capable, uses more of your limit)", haiku: "Haiku (fastest)" });
+    fill($("set-effort"), reply.efforts, reply.settings.effort, { "": "Default", low: "Low (quicker)", medium: "Medium", high: "High", xhigh: "Extra high (slower)" });
+    $("set-split").checked = reply.settings.split_spreads;
+    $("set-instructions").value = reply.instructions;
+    $("set-note").textContent = reply.isDefault ? "These are the built-in instructions." : "These are your own instructions.";
+    showNotes(reply.notes);
+    $("view-main").hidden = true; $("view-settings").hidden = false;
+  }
+  function showNotes(notes) {
+    S.notesBook = notes ? notes.book : "";
+    $("set-notes-box").hidden = !notes;
+    if (!notes) return;
+    $("set-notes").value = notes.text;
+    $("set-notes-hint").textContent = "For " + notes.title + ". Claude adds a line here when a bucket settles who someone is or shows a way this book keeps being misread, and gets these lines with every later question about the book. One note per line. Correct or delete any that are wrong, then Save.";
+  }
+  async function saveSettings(reset) {
+    const body = { model: $("set-model").value, effort: $("set-effort").value, split_spreads: $("set-split").checked, instructions: $("set-instructions").value, reset: !!reset };
+    if (S.notesBook) body.notes = { book: S.notesBook, text: $("set-notes").value };
+    const reply = await api("/settings", body);
+    S.settings = reply.settings;
+    $("set-instructions").value = reply.instructions;
+    showNotes(reply.notes);
+    $("set-note").textContent = "Saved. " + (reply.isDefault ? "Using the built-in instructions." : "Using your own instructions.") + " It applies from the next question.";
+    $("model-tag").textContent = modelName();
+  }
+  function closeSettings() { $("view-settings").hidden = true; $("view-main").hidden = false; }
+
+  // ------------------------------------------------------- panel chrome
+  function setCollapsed(on) {
+    document.body.classList.toggle("collapsed", on);
+    $("reopen").hidden = !on;
+    try { localStorage.setItem(COLLAPSED, on ? "1" : ""); } catch (e) {}
+  }
+  function setWidth(px) {
+    const width = Math.max(320, Math.min(Math.round(window.innerWidth * 0.62), Math.round(px)));
+    $("panel").style.flexBasis = width + "px"; $("panel").style.width = width + "px";
+    return width;
+  }
+  function onKey(e) {
+    if (!e.altKey || e.ctrlKey || e.metaKey) return;
+    const k = (e.key || "").toLowerCase();
+    if (k === "a") { e.preventDefault(); if (document.body.classList.contains("collapsed")) setCollapsed(false); S.expanded = true; renderContext(); ask(); }
+    if (k === "c") { e.preventDefault(); setCollapsed(!document.body.classList.contains("collapsed")); }
+  }
+  function wire() {
+    $("btn-hide").onclick = () => setCollapsed(true);
+    $("reopen").onclick = () => setCollapsed(false);
+    $("btn-reload").onclick = () => { try { site.contentWindow.location.reload(); } catch (e) { site.src = "/"; } };
+    $("btn-new").onclick = async () => { await api("/clear", {}); S.chatSig = "x"; setChat(null); S.expanded = true; renderContext(); };
+    $("btn-settings").onclick = () => ($("view-settings").hidden ? openSettings() : closeSettings());
+    $("set-back").onclick = closeSettings;
+    $("set-save").onclick = () => saveSettings(false);
+    $("set-reset").onclick = () => saveSettings(true);
+    $("followup").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const text = $("followup-text").value.trim();
+      const max = (S.ctx && S.ctx.maxPages) || 10;
+      const pages = [...new Set(($("followup-pages").value.match(/\d+/g) || []).map(Number).filter((n) => n > 0))].slice(0, max);
+      if ((!text && !pages.length) || (S.chat && S.chat.status === "working")) return;
+      $("followup-text").value = ""; $("followup-pages").value = "";
+      const reply = await api("/say", { text, pages });
+      if (reply.error) { S.bucketError = reply.error; renderContext(); }
+      if (reply.chat) { S.chatSig = ""; setChat(reply.chat); $("thread").scrollTop = $("thread").scrollHeight; }
+    });
+    $("followup-pages").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); $("followup").requestSubmit(); } });
+    $("followup-text").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("followup").requestSubmit(); } });
+    document.addEventListener("keydown", onKey);
+    const grip = $("grip");
+    grip.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      document.body.classList.add("dragging"); $("drag-cover").hidden = false;
+      const move = (ev) => setWidth(window.innerWidth - ev.clientX);
+      const up = (ev) => {
+        document.removeEventListener("pointermove", move); document.removeEventListener("pointerup", up);
+        document.body.classList.remove("dragging"); $("drag-cover").hidden = true;
+        api("/settings", { panel_width: setWidth(window.innerWidth - ev.clientX) }).catch(() => {});
+      };
+      document.addEventListener("pointermove", move); document.addEventListener("pointerup", up);
+    });
+  }
+
+  // ------------------------------------------------------------ the loop
+  let lastBucketLoad = 0;
+  async function tick() {
+    try {
+      const ctx = await api("/context");
+      const shape = [ctx.signedIn, ctx.claude, ctx.book].join("|");
+      const reshaped = shape !== S.ctxShape;
+      S.ctx = ctx; S.ctxShape = shape;
+      const sig = ctx.chat ? ctx.chat.id + ":" + ctx.chat.rev : "";
+      if (sig !== S.chatSig && !(S.chat && S.chat.status === "working")) setChat((await api("/chat")).chat);
+      $("banner").hidden = ctx.claude;
+      if (!ctx.claude) $("banner").textContent = "Claude Code was not found on this computer. Install it, run “claude” once in a terminal to sign in, then reopen this window.";
+      const id = ctx.bucket ? ctx.bucket.book + "\n" + ctx.bucket.key + "\n" + ctx.bucket.at : "";
+      if (id !== S.bucketId) {
+        S.bucketId = id; S.bucketSeq = ctx.bucket ? ctx.bucket.seq : -1; lastBucketLoad = Date.now();
+        if (id) await loadBucket(false); else { S.bucket = null; renderContext(); }
+      } else if (ctx.bucket && ctx.bucket.seq !== S.bucketSeq && Date.now() - lastBucketLoad > 3000) {
+        S.bucketSeq = ctx.bucket.seq; lastBucketLoad = Date.now();
+        await loadBucket(true);      // the site read the bucket again: pick up what changed
+      } else if (S.bucket && JSON.stringify(ctx.viewed) !== JSON.stringify(S.bucket.viewed)) {
+        S.bucket.viewed = ctx.viewed; defaultPages(); renderContext();
+      } else if (reshaped) renderContext();
+    } catch (e) {
+      $("banner").hidden = false;
+      $("banner").textContent = "The app behind this window has stopped. Close the window and start booktotree review again.";
+    }
+    setTimeout(tick, 1300);
+  }
+
+  async function start() {
+    wire();
+    let collapsed = false;
+    try { collapsed = localStorage.getItem(COLLAPSED) === "1"; } catch (e) {}
+    setCollapsed(collapsed);
+    try {
+      const reply = await api("/settings");
+      S.settings = reply.settings;
+      setWidth(reply.settings.panel_width);
+      $("model-tag").textContent = modelName();
+    } catch (e) {}
+    startSite();
+    renderContext();
+    if (location.hash === "#settings") openSettings();
+    tick();
+  }
+  start();
+})();

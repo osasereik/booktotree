@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>book·to·tree Review + Claude</title>
+<link rel="icon" href="/favicon.svg?v=2" type="image/svg+xml">
+<link rel="stylesheet" href="/_assistant/static/panel.css">
+</head>
+<body>
+<div id="shell">
+  <iframe id="site" title="Review Console"></iframe>
+  <div id="grip" title="Drag to resize the panel"></div>
+  <aside id="panel" aria-label="Claude">
+    <header>
+      <strong>Claude</strong>
+      <span id="model-tag" class="tag" title="The model answering. Change it in Settings."></span>
+      <span class="spacer"></span>
+      <button id="btn-reload" class="icon" title="Reload the Review Console">&#x21bb;</button>
+      <button id="btn-new" class="icon" title="Clear this conversation">&#x2715;</button>
+      <button id="btn-settings" class="icon" title="Settings and instructions for Claude">&#x2699;</button>
+      <button id="btn-hide" class="icon" title="Hide the panel (Alt+C)">&#x276F;</button>
+    </header>
+    <div id="banner" hidden></div>
+
+    <section id="view-main">
+      <div id="context"><div id="ctx-scroll"></div><div id="ctx-foot"></div></div>
+      <div id="thread" aria-live="polite"></div>
+      <form id="followup" hidden>
+        <textarea id="followup-text" rows="2" placeholder="Ask a follow-up…"></textarea>
+        <div class="followup-side">
+          <input id="followup-pages" type="text" inputmode="numeric" autocomplete="off" placeholder="+ pages" title="Page scans to send with this follow-up, for example 35 36">
+          <button id="followup-send" type="submit">Send</button>
+        </div>
+      </form>
+    </section>
+
+    <section id="view-settings" hidden>
+      <div class="settings-body">
+        <h2>Settings</h2>
+        <label class="row">Model
+          <select id="set-model"></select>
+        </label>
+        <label class="row">Thinking effort
+          <select id="set-effort"></select>
+        </label>
+        <label class="check"><input type="checkbox" id="set-split"> Split double-page scans in two, so small print stays readable</label>
+        <h2>Instructions for Claude</h2>
+        <p class="hint">Sent with every question. Paste your own review rules here, for example the instructions from your Claude project.</p>
+        <textarea id="set-instructions" spellcheck="false"></textarea>
+        <div class="buttons">
+          <button id="set-save" class="primary">Save</button>
+          <button id="set-reset">Use the built-in instructions</button>
+          <span class="spacer"></span>
+          <button id="set-back">Back</button>
+        </div>
+        <p class="hint" id="set-note"></p>
+        <div id="set-notes-box" hidden>
+          <h2>What Claude remembers about this book</h2>
+          <p class="hint" id="set-notes-hint"></p>
+          <textarea id="set-notes" spellcheck="false"></textarea>
+        </div>
+        <p class="hint">Claude answers through the Claude Code sign-in on this computer. It is sent the bucket's records, its warnings and the page scans you tick. The panel only reads from the Review Console; it cannot change anything there.</p>
+      </div>
+    </section>
+  </aside>
+  <button id="reopen" hidden title="Show the Claude panel (Alt+C)">Claude</button>
+  <div id="drag-cover" hidden></div>
+</div>
+<script>window.ASSISTANT_KEY = "__KEY__";</script>
+<script src="/_assistant/static/panel.js"></script>
+</body>
+</html>

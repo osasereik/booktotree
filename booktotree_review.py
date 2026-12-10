@@ -1,0 +1,1550 @@
+"""booktotree review window: the Review Console with Claude beside it.
+
+Run it (or double-click booktotree_review.bat) and a window opens with the
+real Review Console on the left and a Claude panel on the right. Open a bucket
+in a merge review, press "Ask Claude", and Claude is sent that bucket's
+records, the warnings the site raises on it and the page scans you ticked -
+the things you used to screenshot and paste by hand.
+
+How it works
+    The window shows the site through a small pass-through on this computer
+    (127.0.0.1), so the panel can sit next to it and know which bucket is
+    open. Everything the site's own page sends and receives goes through
+    untouched: your edits, your review marks and the site's timer are exactly
+    what they would be in a browser. The panel itself only ever READS from
+    the site (the bucket, its warnings, the scans); it has no way to write.
+
+    Claude runs through the Claude Code sign-in already on this computer (the
+    `claude` command), so there is no API key and no separate bill. What is
+    sent to Claude is what you used to paste: the bucket and the page scans.
+
+This file is separate from the records counter and shares nothing with it.
+Only the standard library is needed; Pillow, if installed, is used to split
+double-page scans so the print stays readable.
+"""
+
+import base64
+import concurrent.futures
+import http.client
+import http.server
+import io
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import webbrowser
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SITE = (os.environ.get("BOOKTOTREE_SITE") or "http://98.88.145.239").rstrip("/")
+PORT = 47651
+UI_DIR = os.path.join(HERE, "review_ui")
+# Your instructions for Claude, your settings and past answers (git-ignored).
+DATA_DIR = os.path.join(HERE, "review_assistant")
+# The window's own browser profile and the scans fetched this session.
+LOCAL_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or HERE, "booktotree-review")
+
+SETTINGS_JSON = os.path.join(DATA_DIR, "settings.json")
+INSTRUCTIONS_TXT = os.path.join(DATA_DIR, "instructions.txt")
+HISTORY_JSONL = os.path.join(DATA_DIR, "answers.jsonl")
+NOTES_DIR = os.path.join(DATA_DIR, "book_notes")    # what Claude learned about each book, one file per book
+
+MODELS = ("sonnet", "opus", "fable", "haiku")
+EFFORTS = ("", "low", "medium", "high", "xhigh")
+DEFAULTS = {"model": "opus", "effort": "", "split_spreads": True, "panel_width": 430}
+MAX_PAGES = 10          # page scans in one question
+MAX_EDGE = 2000         # longest side of a scan sent to Claude, in pixels
+SPREAD_RATIO = 1.25     # wider than this is two book pages side by side
+SCAN_HOSTS = (".amazonaws.com",)
+NOTES_HEADING = "Notes for this book"
+NOTES_PER_ANSWER = 4     # notes kept from one answer
+NOTES_KEPT = 600         # notes kept for one book
+NOTES_SENT = 9000        # characters of notes sent with a question
+
+DEFAULT_INSTRUCTIONS = """\
+You are helping a reviewer with the merge review of a genealogy book in the \
+book-to-tree Review Console. The reviewer is not a genealogist. They read your \
+answer in a narrow panel beside the site and then click the site's buttons, so \
+they need to know which button to press and why, in plain words.
+
+HOW THE REVIEW WORKS
+A machine read every scanned page and made one record for each mention of a \
+person. Records that share a name sit in one bucket. Inside a bucket, rows with \
+the same group number are published as ONE person. The site raises warnings \
+where the resulting family tree looks wrong. The machine's reading is often \
+wrong, so the scans are the authority. Now and then the book itself is wrong.
+
+WHAT THE REVIEWER CAN DO ON THE SITE (use these words)
+- Change a row's group number: the same number joins rows as one person, a \
+different number splits them.
+- "Elsewhere?" joins a row to a person kept in another bucket. A wrong join is \
+hard to undo, so recommend one only when the pages show it is one person.
+- The star beside a Father, Mother, date or other value picks that value as \
+the right one.
+- The star menu on a spouse removes a wrongly linked spouse. "Not their \
+parent" removes a parent the tree inferred.
+- Every warning has an OK button, usually "This is correct" (the question \
+gives its exact label, and the label is what pressing it records), and \
+"Not ok, publish anyway", which publishes what the book prints, keeps it \
+flagged as an error, and takes a note.
+- READ PAGE opens a scan. GO TO jumps to a person.
+
+DECIDING
+Read the scans before the records. Find each person's own entry, the family \
+list of their parents, and any notes about them. Then, for each warning, \
+decide which of these it is:
+1. The machine misread or mislinked something. Say exactly which row, value, \
+parent or spouse to change.
+2. Different people were joined, or one person sits in several groups. Say \
+which rows belong in which group.
+3. The pages print it just as the tree shows, and it can happen (an adoption, \
+a remarriage, a premature birth, many marriages). Then the OK button is right. \
+Quote the line that explains it when there is one.
+4. The book itself is wrong or contradicts itself (a misprint). Do not supply \
+a value the page does not print. Recommend "Not ok, publish anyway" and give a \
+one-sentence note the reviewer can paste. If the page points strongly to the \
+right value, say so and call it an inference.
+Never recommend the OK button for something that cannot be true, or when its \
+label would record the wrong reading (for example "Two different people" when \
+the pages show one child listed twice).
+Never guess what a page says. If the page that would settle it was not \
+attached or cannot be read, name the page number to send and what to look for \
+on it, and mark anything you say meanwhile as provisional.
+
+MISREADINGS THAT COME UP AGAIN AND AGAIN
+- A line of ancestors in brackets after a name, such as "Ted Lee⁴ Coffey \
+(Teddy³, Heber², Warren¹)", lists one ancestor per generation on the \
+family's own side. The machine turns the first name into a father even when \
+she is the mother, gives ancestors the child's surname, makes extra rows with \
+no surname and no dates for them, or matches the top ancestor to a younger \
+namesake. Such a row is a person who already has a proper entry elsewhere.
+- A name reused across generations (father, son and grandson; a child named \
+for a dead sibling or an uncle): the people get joined, or one's spouse, dates \
+or children land on the other. Entry numbers, generation numbers and dates \
+tell them apart.
+- One woman under her maiden name, her married names, a nickname or a middle \
+name she went by is one person.
+- Text that follows an entry can belong to someone else: notes about a spouse, \
+ordinance data for a parent, or a spouse's other marriage get attached to the \
+nearest person.
+- People named as the source of information ("family records held by ...", \
+"according to her daughter ...") get read as spouses or children.
+- A phrase read as a name ("Grandmother Read").
+- The baptism of an adult or of an eight-year-old, taken from church ordinance \
+data, read as an infant christening. It says nothing about the birth year.
+- "Adopted", "twin", "stillborn", "died young" and "they divorced" explain many \
+date warnings, such as siblings born months apart or a child born before the \
+marriage. Check which person the note belongs to.
+- Children listed out of birth order, or a date that contradicts another date \
+on the page, usually mean a misprinted digit in the book.
+- A parent named only in a note ("Father: Ted Smith") gets matched to a person \
+of that name in the family who cannot be the parent.
+
+HOW TO WRITE THE ANSWER
+- First line: the verdict and the button, for example "One person with one \
+set of parents. Don't split; star the right father." If the reviewer must not \
+press the OK button, say so here.
+- Then "What the pages show": one bullet per page. Call a scan by the site's \
+page number and add the printed page number when you can see it, as in \
+"Page 65 (book p. 114)". Quote names, entry numbers and dates as printed.
+- Then "What went wrong", one or two sentences, only when something is wrong.
+- Then "What to do": numbered steps, each naming the row (by its page, group \
+number or a value that sets it apart), the control and the value to choose.
+- Mention another bucket, or a pattern likely to come up again, only when it \
+will save the reviewer work.
+- Plain words and short sentences. A small table is fine for comparing people \
+or listing children. No preamble and no closing offer.
+- Say when you are not sure and what would settle it. If an earlier answer or \
+note of yours turns out wrong, say so plainly and give the correction.
+"""
+
+_lock = threading.RLock()
+
+
+# ----------------------------------------------------------------- settings
+def _read_json(path, fallback):
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, type(fallback)) else fallback
+    except (OSError, ValueError):
+        return fallback
+
+
+def _write_text(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def read_settings():
+    out = dict(DEFAULTS)
+    saved = _read_json(SETTINGS_JSON, {})
+    if saved.get("model") in MODELS:
+        out["model"] = saved["model"]
+    if saved.get("effort") in EFFORTS:
+        out["effort"] = saved["effort"]
+    if isinstance(saved.get("split_spreads"), bool):
+        out["split_spreads"] = saved["split_spreads"]
+    if isinstance(saved.get("panel_width"), int):
+        out["panel_width"] = max(320, min(900, saved["panel_width"]))
+    return out
+
+
+def save_settings(changes):
+    with _lock:
+        current = read_settings()
+        for k in DEFAULTS:
+            if k in changes:
+                current[k] = changes[k]
+        _write_text(SETTINGS_JSON, json.dumps(current, indent=2))
+        return read_settings()
+
+
+def read_instructions():
+    try:
+        with open(INSTRUCTIONS_TXT, encoding="utf-8") as f:
+            text = f.read().strip()
+        return text or DEFAULT_INSTRUCTIONS
+    except OSError:
+        return DEFAULT_INSTRUCTIONS
+
+
+def save_instructions(text):
+    text = (text or "").strip()
+    if not text or text == DEFAULT_INSTRUCTIONS.strip():
+        try:
+            os.remove(INSTRUCTIONS_TXT)
+        except OSError:
+            pass
+    else:
+        _write_text(INSTRUCTIONS_TXT, text + "\n")
+    return read_instructions()
+
+
+def log(message):
+    """A short note in the app's own log. Never sign-in tokens or headers."""
+    try:
+        os.makedirs(LOCAL_DIR, exist_ok=True)
+        path = os.path.join(LOCAL_DIR, "review.log")
+        if os.path.exists(path) and os.path.getsize(path) > 400_000:
+            os.replace(path, path + ".old")
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("%s  %s\n" % (time.strftime("%Y-%m-%d %H:%M:%S"), message))
+    except OSError:
+        pass
+
+
+# -------------------------------------------- what the window is looking at
+class Seen:
+    """What has passed through on its way to the site: who is signed in and
+    which bucket was opened last. Kept in memory only."""
+
+    def __init__(self):
+        self.token = None
+        self.role = None
+        self.book_id = None
+        self.bucket = None       # {"book", "key", "token", "role", "at"}
+        self.pages = []          # [(book, page number, when)] most recent last
+
+    def note_request(self, method, path, headers):
+        split = urllib.parse.urlsplit(path)
+        if not split.path.startswith("/api/"):
+            return None
+        auth = headers.get("Authorization") or ""
+        with _lock:
+            if auth[:7].lower() == "bearer " and auth[7:].strip():
+                self.token = auth[7:].strip()
+                self.role = headers.get("X-Acting-Role") or None
+            if split.path == "/api/auth/logout":
+                self.token = None
+                self.bucket = None
+            m = re.match(r"/api/books/([^/]+)(/.*)?$", split.path)
+            if not m or m.group(1) in ("gedcoms", "gedcomx-state"):
+                return None
+            book = urllib.parse.unquote(m.group(1))
+            rest = m.group(2) or ""
+            self.book_id = book
+            page = re.match(r"/pages/(\d+)/image(-src)?$", rest)
+            if page and method == "GET":
+                self.pages.append((book, int(page.group(1)), time.time()))
+                del self.pages[:-60]
+            if rest == "/buckets/detail" and method == "GET" and self.token:
+                key = urllib.parse.parse_qs(split.query, keep_blank_values=True).get("key", [None])[0]
+                if key is not None:
+                    return {"book": book, "key": key, "token": self.token, "role": self.role}
+        return None
+
+    def note_bucket(self, opened):
+        with _lock:
+            same = self.bucket and (self.bucket["book"], self.bucket["key"]) == (opened["book"], opened["key"])
+            opened["at"] = self.bucket["at"] if same else time.time()
+            opened["seq"] = self.bucket["seq"] + 1 if same else 0     # how often the site has read it
+            self.bucket = opened
+
+    def open_bucket(self):
+        """The open bucket, with the newest sign-in for its role."""
+        with _lock:
+            if not self.bucket:
+                return None
+            opened = dict(self.bucket)
+            if self.token and self.role == opened["role"]:
+                opened["token"] = self.token
+            return opened
+
+    def pages_since(self, book, when):
+        with _lock:
+            out = []
+            for b, n, t in self.pages:
+                if b == book and t >= when - 2 and n not in out:
+                    out.append(n)
+            return out
+
+
+SEEN = Seen()
+
+
+# ------------------------------------------------- reading from the site
+class SiteError(Exception):
+    pass
+
+
+def site_get(path, token, role, timeout=60):
+    """A GET to the site as the person signed in in the window. There is no
+    way to send data here on purpose: the panel only ever reads."""
+    headers = {"Accept": "application/json", "Authorization": "Bearer " + token}
+    if role:
+        headers["X-Acting-Role"] = role
+    req = urllib.request.Request(SITE + path, headers=headers, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise SiteError("The site says you are signed out. Sign in again in the window.")
+        raise SiteError("The site answered HTTP %s for %s" % (e.code, path.split("?")[0]))
+    except (urllib.error.URLError, OSError) as e:
+        raise SiteError("Could not reach the site (%s)" % getattr(e, "reason", e))
+    try:
+        return json.loads(raw) if raw.strip() else None
+    except ValueError:
+        raise SiteError("The site sent something unreadable for %s" % path.split("?")[0])
+
+
+_cache = {}
+
+
+def cached(key, seconds, load):
+    with _lock:
+        hit = _cache.get(key)
+        if hit and time.time() - hit[0] < seconds:
+            return hit[1]
+    value = load()
+    with _lock:
+        _cache[key] = (time.time(), value)
+        for k in [k for k, v in _cache.items() if time.time() - v[0] > 900]:
+            del _cache[k]
+    return value
+
+
+def q(text):
+    return urllib.parse.quote(str(text), safe="")
+
+
+def book_title(book, token, role):
+    def load():
+        data = site_get("/api/books/" + q(book), token, role)
+        return (data or {}).get("title") or book
+    try:
+        return cached(("title", book), 600, load)
+    except SiteError:
+        return book
+
+
+def bucket_detail(book, key, token, role):
+    return site_get("/api/books/%s/buckets/detail?key=%s" % (q(book), q(key)), token, role) or {}
+
+
+def tree_check(book, token, role, fresh=False):
+    """The book's warning report (the same one the site shows warnings from)."""
+    load = lambda: site_get("/api/books/%s/tree-check" % q(book), token, role) or {}
+    if fresh:
+        with _lock:
+            _cache.pop(("check", book), None)
+    try:
+        return cached(("check", book), 20, load)
+    except SiteError as e:
+        log("warning report unavailable: %s" % e)
+        return {}
+
+
+def bucket_findings(detail, report):
+    """The warnings that touch this bucket, open ones first."""
+    key = detail.get("key")
+    ids = {r.get("id") for r in detail.get("records") or []}
+    people = report.get("people") or {}
+    checked = report.get("checked") or {}
+    out = []
+    for check in report.get("checks") or []:
+        for f in check.get("findings") or []:
+            involved = [p for p in f.get("people") or []]
+            here = [p for p in involved if p in ids or (people.get(p) or {}).get("bucket") == key]
+            if not here:
+                continue
+            direct = any(p in ids for p in (f.get("fix") or []))
+            mark = checked.get(f.get("key"))
+            out.append({
+                "key": f.get("key"),
+                "title": check.get("title") or check.get("key") or "Warning",
+                "text": f.get("text") or "",
+                "about": check.get("about") or "",
+                "okLabel": check.get("okLabel") or "",
+                "pages": [p for p in f.get("pages") or [] if isinstance(p, int)],
+                "people": [{"id": p, "name": (people.get(p) or {}).get("name") or "",
+                            "pages": (people.get(p) or {}).get("pages") or [],
+                            "bucket": (people.get(p) or {}).get("bucket") or ""} for p in involved],
+                "columns": f.get("columns") or [],
+                "modelReading": f.get("modelReading"),
+                "marked": bool(mark),
+                "direct": direct,
+                "informational": check.get("blocks") is False,
+            })
+    out.sort(key=lambda f: (f["marked"], f["informational"], not f["direct"]))
+    return out
+
+
+def bucket_summary(opened):
+    """What the panel shows for the open bucket."""
+    book, key, token, role = opened["book"], opened["key"], opened["token"], opened["role"]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        report = pool.submit(tree_check, book, token, role)
+        detail = bucket_detail(book, key, token, role)
+        findings = bucket_findings(detail, report.result())
+    pages = sorted({r.get("page") for r in detail.get("records") or [] if isinstance(r.get("page"), int)})
+    return {
+        "book": book, "bookTitle": book_title(book, token, role), "key": key,
+        "name": detail.get("name") or key, "count": detail.get("count") or len(detail.get("records") or []),
+        "groups": len(detail.get("groups") or []), "pages": pages,
+        "viewed": SEEN.pages_since(book, opened.get("at") or 0),
+        "findings": [{k: f[k] for k in ("key", "title", "text", "pages", "marked", "direct", "informational")}
+                     for f in findings],
+        "at": opened.get("at"),
+    }
+
+
+# --------------------------------------------------------------- the scans
+def scan_url(book, page, token, role):
+    src = site_get("/api/books/%s/pages/%d/image-src?variant=full" % (q(book), page), token, role)
+    url = (src or {}).get("url") or ""
+    parts = urllib.parse.urlsplit(url)
+    site_host = urllib.parse.urlsplit(SITE).netloc
+    trusted = parts.netloc == site_host or (
+        parts.scheme == "https" and any(parts.hostname and parts.hostname.endswith(h) for h in SCAN_HOSTS))
+    if url.startswith("/"):
+        return SITE + url
+    if not trusted:
+        raise SiteError("The scan of page %d is kept somewhere unexpected, so it was not fetched." % page)
+    return url
+
+
+def fetch_scan(book, page, token, role):
+    """The full scan of one page, as bytes (kept for this session)."""
+    folder = os.path.join(LOCAL_DIR, "scans", re.sub(r"[^A-Za-z0-9_.-]", "_", book)[:80])
+    path = os.path.join(folder, "%d.jpg" % page)
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        with open(path, "rb") as f:
+            return f.read()
+    url = scan_url(book, page, token, role)
+    headers = {}
+    if url.startswith(SITE):
+        headers["Authorization"] = "Bearer " + token
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=90) as resp:
+            data = resp.read()
+    except (urllib.error.URLError, OSError) as e:
+        raise SiteError("Could not fetch the scan of page %d (%s)" % (page, getattr(e, "reason", e)))
+    if not data:
+        raise SiteError("The scan of page %d came back empty." % page)
+    try:
+        os.makedirs(folder, exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+    except OSError:
+        pass
+    return data
+
+
+def clear_scans():
+    shutil.rmtree(os.path.join(LOCAL_DIR, "scans"), ignore_errors=True)
+
+
+def media_type(data):
+    if data[:3] == b"\xff\xd8\xff":
+        return "image/jpeg"
+    if data[:8] == b"\x89PNG\r\n\x1a\n":
+        return "image/png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    return "image/jpeg"
+
+
+def prepare_scan(data, split):
+    """[(label, media type, bytes)] ready to send: a double-page scan becomes
+    two halves so the print stays large enough to read."""
+    try:
+        from PIL import Image
+    except ImportError:
+        if len(data) > 4_500_000:
+            raise SiteError("This scan is too large to send as it is. Install Pillow (pip install pillow) "
+                            "so scans can be resized.")
+        return [("", media_type(data), data)]
+    image = Image.open(io.BytesIO(data))
+    image.load()
+    if image.mode not in ("RGB", "L"):
+        image = image.convert("RGB")
+    width, height = image.size
+    parts = [("", image)]
+    if split and width > height * SPREAD_RATIO:
+        overlap = int(width * 0.03)
+        parts = [("left half", image.crop((0, 0, width // 2 + overlap, height))),
+                 ("right half", image.crop((width // 2 - overlap, 0, width, height)))]
+    out = []
+    for label, part in parts:
+        if max(part.size) > MAX_EDGE:
+            scale = MAX_EDGE / float(max(part.size))
+            part = part.resize((max(1, round(part.size[0] * scale)), max(1, round(part.size[1] * scale))),
+                               Image.LANCZOS)
+        buf = io.BytesIO()
+        part.save(buf, "JPEG", quality=88)
+        out.append((label, "image/jpeg", buf.getvalue()))
+    return out
+
+
+# ------------------------------------------------------ what Claude is sent
+DROP_FIELDS = ("cols", "parentFamilyOptions", "occupiedSpouseSlots", "spouseSlots", "spouses",
+               "score", "rule", "movedBy", "spouseId", "spouseName", "marriage")
+
+
+def slim(record):
+    """A record without its empty fields, to keep the question small."""
+    out = {}
+    for k, v in record.items():
+        if k in DROP_FIELDS or v in ("", None, [], {}, False):
+            continue
+        out[k] = v
+    if record.get("inBucket") is False:
+        out["inBucket"] = False
+    return out
+
+
+def inferred_parents(detail, report):
+    """Parents the tree worked out for this bucket's people, not read from a record."""
+    key = detail.get("key")
+    ids = {r.get("id") for r in detail.get("records") or []}
+    return [p for p in report.get("inferredParents") or []
+            if isinstance(p, dict) and (p.get("child") in ids or p.get("bucket") == key)]
+
+
+def describe_bucket(summary, detail, findings, chosen, pages_sent, selection, question, inferred=(), notes=()):
+    groups = []
+    for g in detail.get("groups") or []:
+        item = {k: g[k] for k in ("groupNumber", "canonicalId", "size", "isMerge", "publishedName") if k in g}
+        if g.get("picks"):
+            item["picks"] = g["picks"]
+        if isinstance(g.get("composite"), dict):
+            item["published"] = slim(g["composite"])
+        groups.append(item)
+    records = [slim(r) for r in detail.get("records") or []]
+    lines = [
+        "Book: %s" % summary["bookTitle"],
+        "Bucket: %s (key %s), %s records in %s groups." % (summary["name"], summary["key"], summary["count"],
+                                                          len(groups)),
+        "",
+        "GROUPS - each is currently treated as one person; \"published\" is what would be published for them:",
+        json.dumps(groups, ensure_ascii=False, separators=(",", ":")),
+        "",
+        "RECORDS - one per mention in the book; \"page\" is the scan it was read from, \"groupNumber\" the group "
+        "it sits in, and \"inBucket\": false marks a record shown here from another bucket:",
+        json.dumps(records, ensure_ascii=False, separators=(",", ":")),
+        "",
+    ]
+    picked = [f for f in findings if f["key"] in chosen]
+    others = [f for f in findings if f["key"] not in chosen and not f["marked"]]
+    if picked:
+        lines.append("WARNINGS the reviewer is asking about:")
+        for i, f in enumerate(picked, 1):
+            lines.append("%d. [%s] %s" % (i, f["title"], f["text"]))
+            if f["pages"]:
+                lines.append("   Pages named: %s" % ", ".join(str(p) for p in f["pages"]))
+            if f["columns"]:
+                lines.append("   Fields: %s" % ", ".join(f["columns"]))
+            if f["people"]:
+                lines.append("   People: " + "; ".join(
+                    "%s %s (pages %s%s)" % (p["id"], p["name"], ", ".join(str(x) for x in p["pages"]) or "?",
+                                            ", bucket %s" % p["bucket"] if p["bucket"] else "")
+                    for p in f["people"][:12]))
+            if f["modelReading"]:
+                lines.append("   An earlier machine reading: %s" % json.dumps(f["modelReading"], ensure_ascii=False))
+            if f["marked"]:
+                lines.append("   Already answered by a reviewer.")
+            elif not f["informational"]:
+                lines.append("   Its OK button reads \"%s\"; \"Not ok, publish anyway\" is the other answer."
+                             % (f["okLabel"] or "This is correct"))
+            if f["about"]:
+                lines.append("   The site's guidance for this kind of warning: %s" % f["about"])
+        lines.append("")
+    elif not findings:
+        lines += ["The site raises no warnings on this bucket.", ""]
+    if others:
+        lines.append("Other open warnings on this bucket (not ticked, for context): " + " | ".join(
+            "[%s] %s" % (f["title"], f["text"]) for f in others[:8]))
+        lines.append("")
+    if inferred:
+        lines.append("Parents the tree INFERRED for people here (no record states them; \"Not their parent\" "
+                     "removes one): " + "; ".join(
+                         "%s as %s of %s" % (p.get("parentName") or p.get("parent"), p.get("role") or "parent",
+                                             p.get("childName") or p.get("child")) for p in list(inferred)[:12]))
+        lines.append("")
+    if pages_sent:
+        lines.append("PAGE SCANS attached above: %s." % ", ".join("page %d" % p for p in pages_sent))
+    else:
+        lines.append("No page scans were attached. Say which pages you need to see.")
+    if selection:
+        lines += ["", "The reviewer highlighted this on screen: \"%s\"" % selection.strip()[:2000]]
+    lines += ["", notes_text(notes)]
+    lines += ["", "REVIEWER'S QUESTION: " + (question.strip() or (
+        "Check this bucket against the scans. Are the groups right, and what should I do about %s?"
+        % ("each warning" if picked else "it")))]
+    return "\n".join(lines)
+
+
+def describe_screen(title, screen, pages_sent, selection, question, notes=None):
+    lines = []
+    if title:
+        lines.append("Book: %s" % title)
+    if screen:
+        lines += ["What is on the reviewer's screen in the Review Console (text only):", screen.strip()[:6000], ""]
+    if pages_sent:
+        lines.append("PAGE SCANS attached above: %s." % ", ".join("page %d" % p for p in pages_sent))
+    if selection:
+        lines += ["", "The reviewer highlighted this on screen: \"%s\"" % selection.strip()[:2000]]
+    if notes is not None:
+        lines += ["", notes_text(notes)]
+    lines += ["", "REVIEWER'S QUESTION: " + (question.strip() or "What should I do here?")]
+    return "\n".join(lines)
+
+
+# ------------------------------------------------------------------ Claude
+def page_numbers(values):
+    """Whole page numbers from the panel, in order, without repeats, capped."""
+    pages = []
+    for p in values or []:
+        if isinstance(p, int) and not isinstance(p, bool) and p > 0 and p not in pages:
+            pages.append(p)
+    return pages[:MAX_PAGES]
+
+
+def find_claude():
+    """The `claude` program, as a command list, or None."""
+    override = os.environ.get("BOOKTOTREE_CLAUDE")
+    if override:
+        try:
+            parsed = json.loads(override)
+            if isinstance(parsed, list) and parsed:
+                return [str(x) for x in parsed]
+        except ValueError:
+            pass
+        return [override] if os.path.isfile(override) else None
+    candidates = [shutil.which("claude.exe")]
+    shim = shutil.which("claude")
+    for base in (os.path.dirname(shim) if shim else None,
+                 os.path.join(os.environ.get("APPDATA") or "", "npm")):
+        if base:
+            candidates.append(os.path.join(base, "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe"))
+    candidates.append(os.path.join(os.path.expanduser("~"), ".local", "bin", "claude.exe"))
+    if os.name != "nt":
+        candidates.append(shim)
+    for c in candidates:
+        if c and os.path.isfile(c):
+            return [c]
+    return None
+
+
+class Chat:
+    """One conversation with Claude: the question about a bucket and any
+    follow-ups. One `claude` process serves the whole conversation."""
+
+    def __init__(self, chat_id):
+        self.id = chat_id
+        self.turns = []            # {"role", "text", ...}
+        self.status = "working"    # working | idle | error
+        self.stage = "Starting"
+        self.error = None
+        self.about = None          # {"book", "key", "name"} or None
+        self.model = None
+        self.rev = 0
+        self.proc = None
+        self.first = None          # the first message's content, to restart from
+        self.more = []             # scans sent with follow-ups, for the same purpose
+        self.book = None           # the book this conversation is about, if any
+        self.stopped = False
+        self.preface = ""
+        self.limit_note = None
+        self.stderr_tail = []
+
+    # -- state the panel reads
+    def snapshot(self):
+        with _lock:
+            return {"id": self.id, "turns": [dict(t) for t in self.turns], "status": self.status,
+                    "stage": self.stage, "error": self.error, "about": self.about, "model": self.model,
+                    "rev": self.rev}
+
+    def _touch(self, **changes):
+        with _lock:
+            for k, v in changes.items():
+                setattr(self, k, v)
+            self.rev += 1
+
+    def _fail(self, message):
+        log("claude: %s" % message)
+        self._touch(status="error", error=message, stage="")
+
+    # -- the process
+    def _spawn(self, settings):
+        command = find_claude()
+        if not command:
+            raise SiteError("Claude Code was not found on this computer. Install it (npm install -g "
+                            "@anthropic-ai/claude-code), run `claude` once to sign in, then try again.")
+        instructions = read_instructions()
+        args = command + ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+                          "--include-partial-messages", "--tools", "", "--strict-mcp-config", "--safe-mode",
+                          "--no-session-persistence", "--model", settings["model"]]
+        if settings.get("effort"):
+            args += ["--effort", settings["effort"]]
+        if len(instructions) <= 20000:
+            args += ["--system-prompt", instructions]
+        else:   # too long for a command line: send it with the question instead
+            args += ["--system-prompt", "Follow the reviewer's instructions given in the first message."]
+            self.preface = "INSTRUCTIONS:\n%s\n\n" % instructions
+        os.makedirs(os.path.join(LOCAL_DIR, "claude"), exist_ok=True)
+        flags = 0x08000000 if os.name == "nt" else 0     # no console window
+        self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     cwd=os.path.join(LOCAL_DIR, "claude"), creationflags=flags)
+        threading.Thread(target=self._read, args=(self.proc,), daemon=True).start()
+        threading.Thread(target=self._read_errors, args=(self.proc,), daemon=True).start()
+
+    def _send(self, content):
+        message = {"type": "user", "message": {"role": "user", "content": content}}
+        self.proc.stdin.write((json.dumps(message) + "\n").encode("utf-8"))
+        self.proc.stdin.flush()
+
+    def _read_errors(self, proc):
+        for raw in proc.stderr:
+            line = raw.decode("utf-8", "replace").strip()
+            if line:
+                self.stderr_tail = (self.stderr_tail + [line])[-6:]
+
+    def _read(self, proc):
+        got_text = False
+        for raw in proc.stdout:
+            try:
+                event = json.loads(raw.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            kind = event.get("type")
+            if kind == "system" and event.get("subtype") == "init":
+                self._touch(model=event.get("model"), stage="Claude is reading")
+            elif kind == "stream_event":
+                inner = event.get("event") or {}
+                if inner.get("type") == "message_start":
+                    got_text = False
+                delta = inner.get("delta") or {}
+                if delta.get("type") == "text_delta" and delta.get("text"):
+                    got_text = True
+                    self._append(delta["text"])
+                elif delta.get("type") == "thinking_delta":
+                    self._touch(stage="Claude is thinking")
+            elif kind == "assistant" and not got_text:
+                blocks = (event.get("message") or {}).get("content") or []
+                text = "".join(b.get("text") or "" for b in blocks if isinstance(b, dict) and b.get("type") == "text")
+                if text:
+                    self._append(text)
+            elif kind == "rate_limit_event":
+                info = event.get("rate_limit_info") or {}
+                if info.get("status") not in (None, "allowed", "allowed_warning"):
+                    when = info.get("resetsAt")
+                    until = time.strftime(" It resets at %H:%M.", time.localtime(when)) if isinstance(when, (int, float)) else ""
+                    self.limit_note = "You have reached your Claude usage limit." + until
+            elif kind == "result":
+                self._finish_turn(event)
+        proc.wait()
+        with _lock:
+            if self.proc is proc and self.status == "working" and not self.stopped:
+                tail = " ".join(self.stderr_tail)[-400:]
+                note = self.limit_note
+                self._fail(note or ("Claude stopped unexpectedly. %s" % tail if tail else
+                                    "Claude stopped unexpectedly. Open a terminal and run `claude` to check it is "
+                                    "signed in."))
+
+    def _append(self, text):
+        with _lock:
+            if not self.turns or self.turns[-1]["role"] != "assistant" or self.turns[-1].get("done"):
+                self.turns.append({"role": "assistant", "text": ""})
+            self.turns[-1]["text"] += text
+            self.stage = "Claude is answering"
+            self.rev += 1
+
+    def _finish_turn(self, event):
+        with _lock:
+            answer = self.turns[-1] if self.turns and self.turns[-1]["role"] == "assistant" else None
+            if event.get("is_error"):
+                note = self.limit_note
+                self._fail(note or str(event.get("result") or "Claude could not answer."))
+                return
+            if answer is None and event.get("result"):
+                self._append(str(event["result"]))
+                answer = self.turns[-1]
+            if answer is not None:
+                answer["done"] = True
+                answer["seconds"] = round((event.get("duration_ms") or 0) / 1000.0, 1)
+                if self.book:
+                    answer["text"], notes = split_notes(answer["text"])
+                    kept = add_notes(self.book, notes)
+                    if kept:
+                        answer["notes"] = kept
+            self._touch(status="idle", stage="")
+        if answer is not None:
+            save_answer(self, answer)
+
+    def _scans(self, book, pages, token, role, settings):
+        """The content blocks for these pages' scans."""
+        if not pages:
+            return []
+        if not (token and book):
+            raise SiteError("Sign in and open a book in the window first, so the scans can be fetched.")
+        self._touch(stage="Fetching %s" % ("the scan of page %d" % pages[0] if len(pages) == 1
+                                           else "%d page scans" % len(pages)))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            scans = list(pool.map(lambda p: fetch_scan(book, p, token, role), pages))
+        content = []
+        for page, scan in zip(pages, scans):
+            for label, kind, data in prepare_scan(scan, settings["split_spreads"]):
+                content.append({"type": "text", "text": "Scan of page %d%s:" % (page, ", " + label if label else "")})
+                content.append({"type": "image", "source": {"type": "base64", "media_type": kind,
+                                                            "data": base64.b64encode(data).decode("ascii")}})
+        return content
+
+    # -- what the panel asks for
+    def ask(self, request, opened):
+        """Runs in its own thread: gather the bucket, fetch the scans, ask."""
+        try:
+            settings = read_settings()
+            self._spawn(settings)          # starts up while the scans are fetched
+            token = (opened or {}).get("token") or SEEN.token
+            role = (opened or {}).get("role") if opened else SEEN.role
+            question = str(request.get("question") or "")
+            selection = str(request.get("selection") or "")
+            pages = page_numbers(request.get("pages"))
+            book = (opened or {}).get("book") or SEEN.book_id
+            if pages and not (token and book):
+                raise SiteError("Sign in and open a book in the window first, so the scans can be fetched.")
+            self.book = book or None
+            summary = detail = None
+            findings, inferred = [], []
+            if opened:
+                self._touch(stage="Reading the bucket")
+                detail = bucket_detail(book, opened["key"], token, role)
+                report = tree_check(book, token, role, fresh=True)
+                findings = bucket_findings(detail, report)
+                inferred = inferred_parents(detail, report)
+                summary = {"bookTitle": book_title(book, token, role), "key": opened["key"],
+                           "name": detail.get("name") or opened["key"],
+                           "count": detail.get("count") or len(detail.get("records") or [])}
+                self._touch(about={"book": book, "key": opened["key"], "name": summary["name"],
+                                   "bookTitle": summary["bookTitle"]})
+            content = self._scans(book, pages, token, role, settings)
+            chosen = set(request.get("findings") or [])
+            if opened:
+                text = describe_bucket(summary, detail, findings, chosen, pages, selection, question,
+                                       inferred, notes_for(book, detail))
+            else:
+                title = book_title(book, token, role) if (book and token) else ""
+                text = describe_screen(title, str(request.get("screen") or ""), pages, selection, question,
+                                       notes_for(book) if book else None)
+            content.append({"type": "text", "text": self.preface + text})
+            shown = question.strip() or ("Check this bucket" if opened else "What should I do here?")
+            with _lock:
+                self.turns.append({"role": "user", "text": shown, "pages": pages,
+                                   "findings": [f["text"] for f in findings if f["key"] in chosen]})
+                self.first = content
+                self.stage = "Waiting for Claude"
+                self.rev += 1
+            if self.stopped:
+                return
+            self._send(content)
+        except SiteError as e:
+            self._kill()
+            self._fail(str(e))
+        except (OSError, ValueError) as e:
+            self._gave_up(e)
+        except Exception as e:       # anything unforeseen must still end the wait
+            log("asking failed: %r" % (e,))
+            self._kill()
+            self._fail("Something went wrong preparing the question (%s)." % type(e).__name__)
+
+    def _gave_up(self, error):
+        """Claude could not be started or written to. If it said why before
+        it went, that (shown by the reader) is the message to keep."""
+        proc = self.proc
+        if proc:
+            try:
+                proc.wait(timeout=3)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+            time.sleep(0.3)        # let the reader finish with what it said
+        self._kill()
+        with _lock:
+            if self.status == "working" and not self.stopped:
+                tail = " ".join(self.stderr_tail)[-400:]
+                self._fail(self.limit_note or ("Claude stopped unexpectedly. %s" % tail if tail
+                                               else "Could not ask Claude: %s" % error))
+
+    def say(self, text, pages=()):
+        """A follow-up in the same conversation, with more page scans if asked."""
+        text = (text or "").strip()
+        pages = page_numbers(pages)
+        if not text and not pages:
+            return
+        text = text or "Here %s. Does this change your answer?" % (
+            "is page %d" % pages[0] if len(pages) == 1 else "are pages %s" % ", ".join(str(p) for p in pages))
+        with _lock:
+            if self.status == "working":
+                return
+            earlier = [t for t in self.turns]
+            turn = {"role": "user", "text": text}
+            if pages:
+                turn["pages"] = pages
+            self.turns.append(turn)
+            self.status, self.error, self.stage, self.stopped = "working", None, "Waiting for Claude", False
+            self.rev += 1
+        if pages:      # fetching scans takes a moment: do not hold the panel up
+            threading.Thread(target=self._follow_up, args=(text, pages, earlier), daemon=True).start()
+        else:
+            self._follow_up(text, pages, earlier)
+
+    def _follow_up(self, text, pages, earlier):
+        try:
+            scans = []
+            if pages:
+                opened = SEEN.open_bucket()
+                token = (opened or {}).get("token") or SEEN.token
+                role = (opened or {}).get("role") if opened else SEEN.role
+                scans = self._scans(self.book, pages, token, role, read_settings())
+                self._touch(stage="Waiting for Claude")
+                if self.stopped:
+                    return
+            said = "REVIEWER'S FOLLOW-UP%s: %s" % (
+                " (the scan%s of page%s %s attached above)" % (
+                    "" if len(pages) == 1 else "s", "" if len(pages) == 1 else "s",
+                    ", ".join(str(p) for p in pages)) if pages else "", text)
+            if self.proc and self.proc.poll() is None:
+                self._send(scans + [{"type": "text", "text": said if pages else text}])
+                self.more += scans
+                return
+            # The process has gone (stopped, or the answer failed): start a new
+            # one and give it the conversation so far.
+            self._spawn(read_settings())
+            recap = "\n\n".join("%s: %s" % ("REVIEWER" if t["role"] == "user" else "YOU ANSWERED", t["text"])
+                                for t in earlier[1:] if t.get("text"))
+            content = list(self.first or []) + list(self.more) + scans
+            content.append({"type": "text", "text": ("The conversation so far:\n%s\n\n" % recap if recap else "")
+                            + (said if pages else "REVIEWER'S FOLLOW-UP: " + text)})
+            self._send(content)
+            self.more += scans
+        except SiteError as e:
+            self._kill()
+            self._fail(str(e))
+        except OSError as e:
+            self._gave_up(e)
+        except Exception as e:       # anything unforeseen must still end the wait
+            log("follow-up failed: %r" % (e,))
+            self._kill()
+            self._fail("Something went wrong preparing the follow-up (%s)." % type(e).__name__)
+
+    def _kill(self):
+        proc = self.proc
+        if proc and proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+    def stop(self):
+        with _lock:
+            self.stopped = True
+            was_working = self.status == "working"
+            if was_working:
+                if self.turns and self.turns[-1]["role"] == "assistant":
+                    self.turns[-1]["done"] = True
+                    self.turns[-1]["stopped"] = True
+                self.status, self.stage = "idle", ""
+                self.rev += 1
+        self._kill()
+
+    def close(self):
+        self.stopped = True
+        self._kill()
+
+
+CHAT = None
+
+
+def start_chat(request):
+    global CHAT
+    asked = request.get("bucket") if isinstance(request.get("bucket"), dict) else None
+    with _lock:
+        opened = SEEN.open_bucket() if asked else None
+        if asked and (not opened or (opened["book"], opened["key"]) != (asked.get("book"), asked.get("key"))):
+            # the window has moved on since the panel last looked
+            raise SiteError("The open bucket changed. Check the panel and ask again.")
+        if CHAT:
+            CHAT.close()
+        CHAT = Chat(secrets.token_hex(6))
+        chat = CHAT
+    threading.Thread(target=chat.ask, args=(request, opened), daemon=True).start()
+    return chat
+
+
+# -------------------------------------------------------------- book notes
+# In a long chat, Claude remembers who is who in a book from one bucket to the
+# next. Here every bucket is a new conversation, so what is worth remembering is
+# kept in a small text file per book and sent along with the next question.
+def notes_path(book):
+    return os.path.join(NOTES_DIR, re.sub(r"[^A-Za-z0-9_.-]", "_", book)[:120] + ".txt")
+
+
+def read_notes(book):
+    if not book:
+        return []
+    try:
+        with open(notes_path(book), encoding="utf-8") as f:
+            return [line.strip() for line in f if line.strip()]
+    except OSError:
+        return []
+
+
+def save_notes(book, lines):
+    """Replace a book's notes (the reviewer edits them in Settings)."""
+    kept, seen = [], set()
+    for line in lines:
+        line = re.sub(r"\s+", " ", str(line)).strip().lstrip("-*\u2022 ").strip()[:400]
+        if line and line.lower() not in seen:
+            seen.add(line.lower())
+            kept.append(line)
+    kept = kept[-NOTES_KEPT:]
+    with _lock:
+        if kept:
+            _write_text(notes_path(book), "\n".join(kept) + "\n")
+        else:
+            try:
+                os.remove(notes_path(book))
+            except OSError:
+                pass
+    return kept
+
+
+def add_notes(book, lines):
+    """Keep these notes for the book; returns the ones that are new."""
+    if not (book and lines):
+        return []
+    with _lock:
+        before = {n.lower() for n in read_notes(book)}
+        after = save_notes(book, read_notes(book) + list(lines))
+    return [n for n in after if n.lower() not in before]
+
+
+def split_notes(answer):
+    """(the answer without its notes section, [the notes])."""
+    found = re.search(r"(?im)^[ \t]*(?:#{1,6}[ \t]*)?[*_]{0,2}%s[*_]{0,2}[ \t]*:?[ \t]*[*_]{0,2}[ \t]*$"
+                      % re.escape(NOTES_HEADING), answer or "")
+    if not found:
+        return answer, []
+    notes = []
+    for line in answer[found.end():].splitlines():
+        line = re.sub(r"^\s*(?:[-*\u2022]|\d+[.)])\s+", "", line).replace("**", "").strip()
+        if line:
+            notes.append(line)
+    return answer[:found.start()].rstrip(), notes[:NOTES_PER_ANSWER]
+
+
+def _words(text):
+    return {w for w in re.findall(r"[a-z]{3,}", str(text).lower())}
+
+
+def notes_for(book, detail=None):
+    """The book's notes to send with a question: all of them while they are
+    few, otherwise the ones that share names with this bucket, then the newest."""
+    notes = read_notes(book)
+    if sum(len(n) + 3 for n in notes) <= NOTES_SENT:
+        return notes
+    names = set()
+    for r in (detail or {}).get("records") or []:
+        for k in ("name", "fatherName", "motherName", "spouseName"):
+            names |= _words(r.get(k) or "")
+    ranked = sorted(range(len(notes)), key=lambda i: (-len(names & _words(notes[i])), -i))
+    chosen, used = [], 0
+    for i in ranked:
+        if used + len(notes[i]) + 3 > NOTES_SENT:
+            continue
+        chosen.append(i)
+        used += len(notes[i]) + 3
+    return [notes[i] for i in sorted(chosen)]
+
+
+def notes_text(notes):
+    lines = []
+    if notes:
+        lines += ["NOTES FROM EARLIER BUCKETS OF THIS BOOK - your own, written from scans you read then. Later lines "
+                  "are newer. The scans attached now outrank them; if one is wrong, say so:"]
+        lines += ["- " + n for n in notes]
+        lines.append("")
+    lines.append("When these scans establish something that will help with OTHER buckets of this book, end your answer "
+                 "(this one or a later one in this conversation) with a section headed exactly \"%s\": at most %d "
+                 "bullets of one or two lines, each either who a person is (full name, birth date, parents, spouse, "
+                 "entry number) or a way this book keeps being misread. Each bullet is read on its own later, so "
+                 "name the person in full every time. Only what you read on the scans, and nothing already in the "
+                 "notes above. Leave the section out when there is nothing new."
+                 % (NOTES_HEADING, NOTES_PER_ANSWER))
+    return "\n".join(lines)
+
+
+# ----------------------------------------------------------- past answers
+def save_answer(chat, answer):
+    if not chat.about:
+        return
+    with _lock:
+        question = next((t for t in reversed(chat.turns[:chat.turns.index(answer)]) if t["role"] == "user"), {})
+        entry = {"at": time.strftime("%Y-%m-%d %H:%M"), "book": chat.about["book"], "key": chat.about["key"],
+                 "name": chat.about["name"], "question": question.get("text") or "",
+                 "pages": question.get("pages") or [], "answer": answer["text"], "model": chat.model or ""}
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(HISTORY_JSONL, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except OSError as e:
+        log("could not save the answer: %s" % e)
+
+
+def past_answers(book, key, limit=5):
+    out = []
+    try:
+        with open(HISTORY_JSONL, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if entry.get("book") == book and entry.get("key") == key:
+                    out.append(entry)
+    except OSError:
+        pass
+    return out[-limit:][::-1]
+
+
+# ------------------------------------------------------------- the server
+HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
+              "transfer-encoding", "upgrade", "proxy-connection"}
+TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+         ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon"}
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "booktotree-review"
+    key = ""            # set when the server starts
+    alive = time.time()
+
+    def log_message(self, *args):
+        pass
+
+    def handle_one_request(self):
+        try:
+            super().handle_one_request()
+        except (ConnectionError, socket.timeout, TimeoutError):
+            self.close_connection = True
+
+    def _route(self):
+        host = (self.headers.get("Host") or "").lower()
+        port = self.server.server_address[1]
+        if host not in ("127.0.0.1:%d" % port, "localhost:%d" % port):
+            self.close_connection = True
+            return self._plain(403, "This address is not allowed.")
+        if self.path == "/_assistant" or self.path.startswith("/_assistant/") or self.path.startswith("/_assistant?"):
+            return self._local()
+        return self._forward()
+
+    do_GET = do_POST = do_PUT = do_DELETE = do_PATCH = do_HEAD = do_OPTIONS = _route
+
+    # -- small replies
+    def _plain(self, status, text, kind="text/plain; charset=utf-8"):
+        body = text.encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def _json(self, data, status=200):
+        self._plain(status, json.dumps(data, ensure_ascii=False), "application/json; charset=utf-8")
+
+    def _body(self):
+        length = self.headers.get("Content-Length")
+        if length:
+            return self.rfile.read(int(length))
+        if (self.headers.get("Transfer-Encoding") or "").lower() == "chunked":
+            out = b""
+            while True:
+                size = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
+                if not size:
+                    while self.rfile.readline().strip():
+                        pass
+                    return out
+                out += self.rfile.read(size)
+                self.rfile.readline()
+        return None
+
+    # -- the panel's own pages and calls
+    def _local(self):
+        split = urllib.parse.urlsplit(self.path)
+        path = split.path[len("/_assistant"):] or "/"
+        query = urllib.parse.parse_qs(split.query, keep_blank_values=True)
+        if self.command == "GET" and path in ("/", "/index.html"):
+            if split.path == "/_assistant":
+                self.send_response(302)
+                self.send_header("Location", "/_assistant/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            with open(os.path.join(UI_DIR, "index.html"), encoding="utf-8") as f:
+                page = f.read().replace("__KEY__", Handler.key)
+            body = page.encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", TYPES[".html"])
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.command == "GET" and path.startswith("/static/"):
+            name = os.path.basename(path)
+            full = os.path.join(UI_DIR, name)
+            ext = os.path.splitext(name)[1]
+            if ext not in TYPES or not os.path.isfile(full):
+                return self._plain(404, "Not found")
+            with open(full, "rb") as f:
+                body = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", TYPES[ext])
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path == "/ping":
+            return self._json({"app": "booktotree-review"})
+        # Everything below acts for the person at the window: it needs the key
+        # that only the window's own page is given.
+        if not secrets.compare_digest(self.headers.get("X-Assistant-Key") or "", Handler.key):
+            self.close_connection = True
+            # Take a small body off the line first: closing with it unread can
+            # lose the refusal on its way back, and the caller sees a dropped
+            # connection instead.
+            length = self.headers.get("Content-Length") or ""
+            if length.isdigit() and 0 < int(length) <= 65536:
+                self.rfile.read(int(length))
+            return self._plain(403, "Not allowed.")
+        Handler.alive = time.time()
+        raw = self._body() if self.command == "POST" else None
+        try:
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+            if not isinstance(data, dict):
+                data = {}
+        except ValueError:
+            return self._json({"error": "That request could not be read."}, 400)
+        try:
+            self._json(self._call(path, query, data))
+        except SiteError as e:
+            self._json({"error": str(e)}, 200)
+        except Exception as e:     # a bug here must not take the window down
+            log("panel call %s failed: %r" % (path, e))
+            self._json({"error": "Something went wrong in the panel (%s)." % type(e).__name__}, 200)
+
+    def _call(self, path, query, data):
+        global CHAT
+        get, post = self.command == "GET", self.command == "POST"
+        if get and path == "/context":
+            with _lock:
+                bucket = dict(SEEN.bucket) if SEEN.bucket else None
+                chat = CHAT
+                out = {"signedIn": bool(SEEN.token), "book": SEEN.book_id,
+                       "bucket": {"book": bucket["book"], "key": bucket["key"], "at": bucket["at"],
+                                  "seq": bucket["seq"]} if bucket else None,
+                       "viewed": SEEN.pages_since(bucket["book"], bucket["at"]) if bucket else [],
+                       "chat": {"id": chat.id, "rev": chat.rev, "status": chat.status} if chat else None,
+                       "claude": bool(find_claude()), "maxPages": MAX_PAGES}
+            return out
+        if get and path == "/bucket":
+            bucket = SEEN.open_bucket()
+            if not bucket:
+                return {"bucket": None}
+            summary = bucket_summary(bucket)
+            summary["past"] = past_answers(bucket["book"], bucket["key"])
+            return {"bucket": summary}
+        if get and path == "/chat":
+            return {"chat": CHAT.snapshot() if CHAT else None}
+        if post and path == "/ask":
+            return {"chat": start_chat(data).snapshot()}
+        if post and path == "/say":
+            if not CHAT:
+                raise SiteError("There is no conversation to continue. Ask again.")
+            CHAT.say(str(data.get("text") or ""), data.get("pages"))
+            return {"chat": CHAT.snapshot()}
+        if post and path == "/stop":
+            if CHAT:
+                CHAT.stop()
+            return {"chat": CHAT.snapshot() if CHAT else None}
+        if post and path == "/clear":
+            with _lock:
+                if CHAT:
+                    CHAT.close()
+                CHAT = None
+            return {"chat": None}
+        if get and path == "/settings":
+            return {"settings": read_settings(), "instructions": read_instructions(),
+                    "isDefault": read_instructions().strip() == DEFAULT_INSTRUCTIONS.strip(),
+                    "models": MODELS, "efforts": EFFORTS, "notes": self._notes()}
+        if post and path == "/settings":
+            changes = {}
+            if data.get("model") in MODELS:
+                changes["model"] = data["model"]
+            if data.get("effort") in EFFORTS:
+                changes["effort"] = data["effort"]
+            if isinstance(data.get("split_spreads"), bool):
+                changes["split_spreads"] = data["split_spreads"]
+            if isinstance(data.get("panel_width"), (int, float)):
+                changes["panel_width"] = int(data["panel_width"])
+            settings = save_settings(changes)
+            if "instructions" in data:
+                save_instructions("" if data.get("reset") else str(data.get("instructions") or ""))
+            notes = data.get("notes")
+            if isinstance(notes, dict) and isinstance(notes.get("book"), str) and notes["book"]:
+                save_notes(notes["book"], str(notes.get("text") or "").splitlines())
+            return {"settings": settings, "instructions": read_instructions(),
+                    "isDefault": read_instructions().strip() == DEFAULT_INSTRUCTIONS.strip(),
+                    "notes": self._notes()}
+        raise SiteError("Unknown request.")
+
+    def _notes(self):
+        """The notes kept for the book that is open, for the Settings page."""
+        with _lock:
+            book = (SEEN.bucket or {}).get("book") or SEEN.book_id or (CHAT.book if CHAT else None)
+            token, role = SEEN.token, SEEN.role
+        if not book:
+            return None
+        title = book
+        if token:
+            try:
+                title = book_title(book, token, role) or book
+            except SiteError:
+                pass
+        return {"book": book, "title": title, "text": "\n".join(read_notes(book))}
+
+    # -- everything else goes to the site, untouched
+    def _forward(self):
+        body = self._body()
+        opened = SEEN.note_request(self.command, self.path, self.headers)
+        site = urllib.parse.urlsplit(SITE)
+        headers = {}
+        for name, value in self.headers.items():
+            low = name.lower()
+            if low in HOP_BY_HOP or low in ("host", "content-length"):
+                continue
+            if low == "origin":
+                value = SITE
+            elif low == "referer":
+                value = SITE + (urllib.parse.urlsplit(value).path or "/")
+            headers[name] = value
+        headers["Host"] = site.netloc
+        if body is not None:
+            headers["Content-Length"] = str(len(body))
+        live = urllib.parse.urlsplit(self.path).path == "/api/stream"
+        maker = http.client.HTTPSConnection if site.scheme == "https" else http.client.HTTPConnection
+        conn = maker(site.hostname, site.port, timeout=1800 if live else 300)
+        try:
+            conn.request(self.command, self.path, body=body, headers=headers)
+            resp = conn.getresponse()
+        except (OSError, http.client.HTTPException) as e:
+            conn.close()
+            return self._plain(502, "The Review Console could not be reached (%s). Check your connection and reload."
+                               % (getattr(e, "strerror", None) or type(e).__name__))
+        try:
+            if opened and resp.status in (200, 304):
+                SEEN.note_bucket(opened)
+            no_body = self.command == "HEAD" or resp.status in (204, 304) or resp.status < 200
+            self.send_response_only(resp.status, resp.reason)
+            length = None
+            for name, value in resp.getheaders():
+                low = name.lower()
+                if low in HOP_BY_HOP or low == "x-frame-options":
+                    continue
+                if low == "content-security-policy" and "frame-ancestors" in value.lower():
+                    continue
+                if low == "location" and value.startswith(SITE):
+                    value = value[len(SITE):] or "/"
+                if low == "content-length":
+                    length = value
+                self.send_header(name, value)
+            chunked = length is None and not no_body
+            if chunked:
+                self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            if no_body:
+                return
+            while True:
+                piece = resp.read1(65536)
+                if not piece:
+                    break
+                if chunked:
+                    self.wfile.write(b"%x\r\n" % len(piece) + piece + b"\r\n")
+                else:
+                    self.wfile.write(piece)
+                self.wfile.flush()
+            if chunked:
+                self.wfile.write(b"0\r\n\r\n")
+        except (OSError, http.client.HTTPException):
+            self.close_connection = True
+        finally:
+            conn.close()
+
+
+class Server(http.server.ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = False
+
+
+def start_server(port=PORT):
+    Handler.key = secrets.token_urlsafe(24)
+    server = Server(("127.0.0.1", port), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+# -------------------------------------------------------------- the window
+def find_browser():
+    roots = [os.environ.get(v) for v in ("PROGRAMFILES(X86)", "PROGRAMFILES", "LOCALAPPDATA")]
+    for tail in (r"Microsoft\Edge\Application\msedge.exe", r"Google\Chrome\Application\chrome.exe"):
+        for root in roots:
+            if root and os.path.isfile(os.path.join(root, tail)):
+                return os.path.join(root, tail)
+    return shutil.which("msedge") or shutil.which("chrome") or shutil.which("chromium")
+
+
+def open_window(port):
+    """Open the app window. Returns the browser process, or None when the
+    address was handed to the default browser instead."""
+    address = "http://127.0.0.1:%d/_assistant/" % port
+    browser = find_browser()
+    if not browser:
+        webbrowser.open(address)
+        return None
+    profile = os.path.join(LOCAL_DIR, "browser")
+    os.makedirs(profile, exist_ok=True)
+    return subprocess.Popen([browser, "--app=" + address, "--user-data-dir=" + profile, "--no-first-run",
+                             "--no-default-browser-check", "--disable-background-mode",
+                             # its own clean profile: no extensions reading the pages or opening tabs
+                             "--disable-extensions", "--disable-sync", "--window-size=1560,960"])
+
+
+GONE_AFTER = 150     # seconds without a sign of life from the window's page
+
+
+def wait_for_window(browser, started):
+    """Stay until the window is closed: its browser has ended, or its page
+    (which checks in every second or two; about once a minute when minimised)
+    has been silent for a good while."""
+    Handler.alive = time.time() + 60          # time to open and load
+    last = time.time()
+    while True:
+        time.sleep(1)
+        now = time.time()
+        if now - last > 15:                   # the computer was asleep: start counting afresh
+            Handler.alive = now
+        last = now
+        if browser is not None and browser.poll() is not None and now - started > 8:
+            return                            # (sooner than that, it only handed over to a running browser)
+        if now - Handler.alive > GONE_AFTER:
+            return
+
+
+def already_running(port):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:%d/_assistant/ping" % port, timeout=3) as resp:
+            return json.loads(resp.read().decode("utf-8")).get("app") == "booktotree-review"
+    except (OSError, ValueError):
+        return False
+
+
+def main(argv=None):
+    argv = sys.argv[1:] if argv is None else argv
+    port = PORT
+    if "--port" in argv:
+        port = int(argv[argv.index("--port") + 1])
+    try:
+        server = start_server(port)
+    except OSError:
+        if already_running(port):
+            open_window(port)       # a second start just brings up a window
+            return 0
+        message = "The review window could not start: port %d is in use by another program." % port
+        log(message)
+        if sys.stdout:
+            print(message)
+        return 1
+    clear_scans()
+    log("started on port %d" % port)
+    try:
+        if "--no-window" in argv:
+            while True:
+                time.sleep(3600)
+        started = time.time()
+        browser = open_window(port)
+        wait_for_window(browser, started)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if CHAT:
+            CHAT.close()
+        server.shutdown()
+        clear_scans()
+        log("closed")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

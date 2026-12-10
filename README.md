@@ -128,3 +128,77 @@ one full record of your work. Once a week, before it is next written, a dated
 copy is kept in `backups/` (the newest 12 are kept). If the log is ever
 damaged, the next check carries on from the newest backup and keeps the
 damaged file beside it.
+
+# booktotree review window (the Review Console with Claude beside it)
+
+A second, separate app. It opens the real Review Console in its own window
+with a Claude panel on the right, so a merge review no longer means taking
+screenshots of a bucket's warning and of the pages and pasting them into
+Claude by hand.
+
+## Run
+
+- `python booktotree_review.py` (or double-click `booktotree_review.bat`)
+- Sign in to the Review Console in the window as usual. The window keeps its
+  own sign-in, separate from your browser.
+
+Needs Python 3.8+, Microsoft Edge (or Chrome), and Claude Code installed and
+signed in on this computer (`npm install -g @anthropic-ai/claude-code`, then
+run `claude` once). Claude answers through that sign-in: there is no API key
+and no separate bill; questions count against your normal Claude usage.
+Pillow (`pip install pillow`) is optional but recommended: with it, a scan of
+two facing pages is sent as two halves so small print stays readable.
+
+## Using it
+
+- Open a bucket in a merge review. The panel shows the bucket, the warnings
+  the site raises on it, and the pages its records come from. Warnings that
+  are still open are ticked, and so are the pages they name; a green dot marks
+  a page you have opened while in this bucket. Tick or untick, add any other
+  page number, add a note if you like, and press **Ask Claude about this
+  bucket** (Alt+A).
+- Claude is sent the bucket's groups and records, the ticked warnings with the
+  site's own guidance for them, the ticked page scans at full size, and any
+  text you have highlighted on the site. The answer appears as it is written;
+  ask follow-ups underneath, or press Stop.
+- The answer starts with the verdict and the button to press, then what each
+  page prints, what went wrong, and the steps to take on the site.
+- When Claude asks for another page, type its number in **+ pages** beside the
+  follow-up box and press Send: the scan goes into the same conversation.
+- Claude keeps short notes about each book (who a person is, a way the book
+  keeps being misread) and gets them back with every later question about that
+  book, so it does not start from nothing in the next bucket. New notes show
+  under the answer as "Remembered for this book". Read, correct or delete them
+  in the settings.
+- Earlier answers for a bucket are kept and shown when you come back to it.
+- Away from a bucket (an extraction page, tree review) you can still type a
+  question and add page numbers; Claude is sent the text on screen instead.
+- The gear opens the settings: the model, how hard it thinks, and the
+  **instructions for Claude**, which are sent with every question. Paste your
+  own review rules there (for example the instructions from your Claude
+  project) to replace the built-in ones.
+- Drag the bar between the site and the panel to resize it; Alt+C hides and
+  shows the panel; the round arrow reloads the site.
+
+## What it does and does not do
+
+- The window shows the site through a small pass-through on this computer
+  (`127.0.0.1:47651`). Everything the site's own page sends and receives goes
+  through unchanged: your edits, your review marks and the site's timer are
+  exactly what they would be in a browser.
+- The panel only ever reads from the site (the bucket, the warning report,
+  the scans). It cannot change anything there; you act on Claude's advice
+  yourself, in the site.
+- Your sign-in is held in memory while the window is open and never written
+  to disk. Page scans fetched for a question are kept in
+  `%LOCALAPPDATA%\booktotree-review` for the session and cleared when the
+  window closes.
+- What goes to Claude is what you used to paste by hand: the bucket and the
+  page scans.
+
+## Files
+
+- `booktotree_review.py`, `review_ui/` - the app and its panel.
+- `review_assistant/` (not committed) - your settings, your own instructions
+  for Claude (`instructions.txt`), past answers (`answers.jsonl`), and the
+  notes kept for each book (`book_notes/`).
