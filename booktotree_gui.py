@@ -233,20 +233,29 @@ class App(tk.Tk):
             var = tk.StringVar()
             ttk.Entry(t, textvariable=var, width=10).grid(row=r, column=1, sticky="w", padx=12)
             self.set_vars[key] = var
+        r = len(fields)
         self.auto_claim_var = tk.BooleanVar()
         ttk.Checkbutton(t, variable=self.auto_claim_var,
                         text="Grab a free book automatically when I am not holding one").grid(
-            row=len(fields), column=0, columnspan=3, sticky="w", pady=(10, 0))
+            row=r, column=0, columnspan=3, sticky="w", pady=(10, 0))
+        self.reviewer_var = tk.BooleanVar()
+        ttk.Checkbutton(t, variable=self.reviewer_var,
+                        text="When no lead book is free, sign in as reviewer and grab a reviewer book").grid(
+            row=r + 1, column=0, columnspan=3, sticky="w", pady=(4, 0))
         ttk.Button(t, text="Save settings", command=self.save_settings).grid(
-            row=len(fields) + 1, column=0, sticky="w", pady=(12, 24))
+            row=r + 2, column=0, sticky="w", pady=(12, 20))
 
-        ttk.Separator(t).grid(row=len(fields) + 2, column=0, columnspan=3, sticky="ew")
+        ttk.Separator(t).grid(row=r + 3, column=0, columnspan=3, sticky="ew")
         self.signin_label = ttk.Label(t, text="")
-        self.signin_label.grid(row=len(fields) + 3, column=0, sticky="w", pady=(16, 6))
+        self.signin_label.grid(row=r + 4, column=0, sticky="w", pady=(14, 6))
         ttk.Button(t, text="Change sign-in", command=lambda: self.ask_credentials(force=True)).grid(
-            row=len(fields) + 4, column=0, sticky="w")
+            row=r + 5, column=0, sticky="w")
+        self.reviewer_label = ttk.Label(t, text="")
+        self.reviewer_label.grid(row=r + 6, column=0, columnspan=3, sticky="w", pady=(14, 6))
+        ttk.Button(t, text="Reviewer sign-in", command=self.ask_reviewer).grid(
+            row=r + 7, column=0, sticky="w")
         ttk.Label(t, text="Files are saved in: " + core.HERE, style="Muted.TLabel").grid(
-            row=len(fields) + 5, column=0, columnspan=3, sticky="w", pady=(24, 0))
+            row=r + 8, column=0, columnspan=3, sticky="w", pady=(20, 0))
         self.load_settings()
 
     def _build_log(self):
@@ -260,9 +269,19 @@ class App(tk.Tk):
         for key, var in self.set_vars.items():
             var.set("%g" % float(cfg.get(key, core.DEFAULTS[key])))
         self.auto_claim_var.set(bool(cfg.get("auto_claim", core.DEFAULTS["auto_claim"])))
+        self.reviewer_var.set(bool(cfg.get("reviewer_fallback", core.DEFAULTS["reviewer_fallback"])))
         user = cfg.get("username")
         self.signin_label.configure(
             text=("Signing in as: %s (%s)" % (user, cfg.get("role", "lead"))) if user else "Not signed in yet")
+        if cfg.get("reviewer_username") and cfg.get("reviewer_password"):
+            text = "Reviewer sign-in: %s" % cfg["reviewer_username"]
+            if cfg.get("role", "lead") != "lead":
+                text += "  (only used when the main sign-in is a lead)"
+            elif not self.reviewer_var.get():
+                text += "  (switched off above)"
+        else:
+            text = "Reviewer sign-in: not set - needed to grab reviewer books"
+        self.reviewer_label.configure(text=text)
 
     def save_settings(self):
         cfg = read_cfg()
@@ -276,7 +295,9 @@ class App(tk.Tk):
             return
         cfg.update({k: (int(v) if v == int(v) else v) for k, v in values.items()})
         cfg["auto_claim"] = bool(self.auto_claim_var.get())
+        cfg["reviewer_fallback"] = bool(self.reviewer_var.get())
         write_cfg(cfg)
+        self.load_settings()
         if self.next_at:
             self.next_at = time.time() + values["check_interval_minutes"] * 60
         core.write_period_files(read_log(), datetime.now())
@@ -341,6 +362,68 @@ class App(tk.Tk):
         if force:
             self.after(100, self.check_now)
         return username, password, role
+
+    def ask_reviewer(self):
+        """Save, change or remove the second (reviewer) sign-in."""
+        cfg = read_cfg()
+        saved = bool(cfg.get("reviewer_username") and cfg.get("reviewer_password"))
+        win = tk.Toplevel(self)
+        win.title("Reviewer sign-in")
+        win.transient(self)
+        win.grab_set()
+        win.resizable(False, False)
+        body = ttk.Frame(win, padding=18)
+        body.pack()
+        ttk.Label(body, justify="left", style="Muted.TLabel", text=(
+            "Your sign-in for the reviewer role. It is used only to grab a book:\n"
+            "when you are not holding one and no lead book is free, it signs in\n"
+            "as reviewer, takes a reviewer book and signs out again.")).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        user_var = tk.StringVar(value=cfg.get("reviewer_username", ""))
+        pass_var = tk.StringVar()
+        ttk.Label(body, text="Reviewer username or email").grid(row=1, column=0, sticky="w", pady=4)
+        user_entry = ttk.Entry(body, textvariable=user_var, width=28)
+        user_entry.grid(row=1, column=1, padx=8)
+        ttk.Label(body, text="Reviewer password").grid(row=2, column=0, sticky="w", pady=4)
+        pass_entry = ttk.Entry(body, textvariable=pass_var, show="*", width=28)
+        pass_entry.grid(row=2, column=1, padx=8)
+        ttk.Label(body, text="Saved in config.json on this laptop.", style="Muted.TLabel").grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(8, 12))
+        result = {}
+
+        def ok(*_):
+            if not user_var.get().strip() or not pass_var.get():
+                return
+            result["v"] = (user_var.get().strip(), pass_var.get())
+            win.destroy()
+
+        def remove():
+            result["v"] = None
+            win.destroy()
+
+        buttons = ttk.Frame(body)
+        buttons.grid(row=4, column=0, columnspan=2, sticky="e")
+        if saved:
+            ttk.Button(buttons, text="Remove", command=remove).pack(side="left", padx=(0, 8))
+        ttk.Button(buttons, text="Save", command=ok).pack(side="left")
+        win.bind("<Return>", ok)
+        (pass_entry if user_var.get() else user_entry).focus_set()
+        self.wait_window(win)
+
+        if "v" not in result:
+            return
+        cfg = read_cfg()
+        if result["v"] is None:
+            cfg.pop("reviewer_username", None)
+            cfg.pop("reviewer_password", None)
+            message = "Reviewer sign-in removed"
+        else:
+            cfg["reviewer_username"], cfg["reviewer_password"] = result["v"]
+            cfg["reviewer_fallback"] = True
+            message = "Reviewer sign-in saved"
+        write_cfg(cfg)
+        self.load_settings()
+        self.status.configure(text=message)
 
     # ------------------------------------------------------------ checking
     def check_now(self):

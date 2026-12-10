@@ -33,6 +33,16 @@ Settings in config.json:
     auto_claim               true/false: when a check finds you are not
                              holding a book, grab the free book with the
                              most individuals (default true)
+    reviewer_username        your sign-in for the reviewer role. It is used
+    reviewer_password        only to grab a book: when a lead is not holding
+                             a book and no lead book can be taken, the
+                             script signs in as reviewer, takes a free
+                             reviewer book and signs out again. Everything
+                             else, counting included, uses the main sign-in.
+                             Set them in the window's Settings tab.
+    reviewer_fallback        true/false: grab a reviewer book that way
+                             (default true; does nothing until the reviewer
+                             details are saved)
 
 Uses only the Python standard library (Python 3.8+).
 """
@@ -63,6 +73,7 @@ DEFAULTS = {
     "minutes_per_1000_names": 30,
     "target_hours_per_week": 40,
     "auto_claim": True,
+    "reviewer_fallback": True,
 }
 RETIRED_SETTINGS = ("target_hours_per_period",)  # the target is per week now
 
@@ -136,6 +147,21 @@ def auto_claim_enabled():
             return bool(json.load(f).get("auto_claim", DEFAULTS["auto_claim"]))
     except (OSError, ValueError):
         return DEFAULTS["auto_claim"]
+
+
+def reviewer_sign_in():
+    """(username, password) of the reviewer sign-in, or None when it is
+    switched off or the details have not been saved."""
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            cfg = json.load(f)
+    except (OSError, ValueError):
+        cfg = {}
+    if not cfg.get("reviewer_fallback", DEFAULTS["reviewer_fallback"]):
+        return None
+    username = os.environ.get("BOOKTOTREE_REVIEWER_USERNAME") or cfg.get("reviewer_username")
+    password = os.environ.get("BOOKTOTREE_REVIEWER_PASSWORD") or cfg.get("reviewer_password")
+    return (username, password) if username and password else None
 
 
 # ----------------------------------------------------------------- periods
@@ -345,7 +371,7 @@ def grab_free_book(books, user, token, role):
     """Claim one free book. Returns True if a book was taken."""
     candidates = free_books(books, user, role)
     if not candidates:
-        print("Not holding a book, and no free book is available right now.")
+        print("Not holding a book, and no free book is available as %s right now." % role)
         return False
     for b in candidates[:3]:  # someone may take one a moment before us
         try:
@@ -353,10 +379,10 @@ def grab_free_book(books, user, token, role):
         except RuntimeError as e:
             print("  could not take %r: %s" % (b.get("title"), e))
             continue
-        print("Grabbed a free book for you: %s (%s individuals)"
-              % (b.get("title") or b["id"], b.get("people", "?")))
+        print("Grabbed a free book for you as %s: %s (%s individuals)"
+              % (role, b.get("title") or b["id"], b.get("people", "?")))
         return True
-    print("Not holding a book, and the free books could not be taken.")
+    print("Not holding a book, and the free %s books could not be taken." % role)
     return False
 
 
@@ -381,13 +407,17 @@ class SignInRejected(Exception):
     pass
 
 
-def run_once(username, password, role):
+_reviewer_rejected = set()  # reviewer sign-in details the server has refused
+
+
+def sign_in(username, password, role):
+    """Returns (token, user). Raises SignInRejected on a wrong password."""
     # At laptop start-up the Wi-Fi may not be connected yet: retry for ~5 minutes.
     for attempt in range(20):
         try:
             login = api("/api/auth/login", body={
                 "identifier": username, "password": password, "role": role, "remember": False})
-            break
+            return login["token"], login["user"]
         except RuntimeError as e:
             if "HTTP 401" in str(e) or "HTTP 403" in str(e):
                 raise SignInRejected(str(e))
@@ -395,17 +425,66 @@ def run_once(username, password, role):
                 raise
             print("No connection yet, retrying in 15s...")
             time.sleep(15)
-    token = login["token"]
-    uid = login["user"]["id"]
-    print("Signed in as %s (%s)" % (login["user"].get("name") or username, role))
 
+
+def fetch_books(token, role):
     books = as_list(api("/api/books", token, role=role), "books", "items", "data")
-    books = [b for b in books if isinstance(b, dict)]
+    return [b for b in books if isinstance(b, dict)]
 
+
+def grab_as_reviewer():
+    """Sign in as reviewer just long enough to take a free reviewer book, then
+    sign out again. Returns True if a book was taken. Nothing is tracked from
+    this sign-in: a book taken here shows up under the lead sign-in."""
+    details = reviewer_sign_in()
+    if not details:
+        return False
+    if details in _reviewer_rejected:
+        print("Reviewer sign-in was rejected earlier; not trying it again until it is changed.")
+        return False
+    try:
+        token, user = sign_in(details[0], details[1], "reviewer")
+    except SignInRejected as e:
+        _reviewer_rejected.add(details)  # don't keep hammering with a wrong password
+        print("Reviewer sign-in was rejected, so no reviewer book was taken. "
+              "Set the reviewer sign-in again in Settings. (%s)" % e)
+        return False
+    except (RuntimeError, KeyError) as e:
+        print("Note: could not sign in as reviewer this time (%s)" % e)
+        return False
+    print("Signed in as %s (reviewer) to look for a book" % (user.get("name") or details[0]))
+    try:
+        books = fetch_books(token, "reviewer")
+        if any(is_holding(b, user.get("id")) for b in books):
+            print("Already holding a book as reviewer; not taking another.")
+            return False
+        return grab_free_book(books, user, token, "reviewer")
+    except RuntimeError as e:
+        print("Note: could not look for a reviewer book this time (%s)" % e)
+        return False
+    finally:
+        try:
+            api("/api/auth/logout", token, body={}, role="reviewer")
+        except RuntimeError:
+            pass
+
+
+def run_once(username, password, role):
+    token, user = sign_in(username, password, role)
+    uid = user["id"]
+    print("Signed in as %s (%s)" % (user.get("name") or username, role))
+
+    books = fetch_books(token, role)
+
+    # Not holding anything: take a lead book, and only if none can be taken,
+    # sign in as reviewer for a moment and take a reviewer book instead.
     if auto_claim_enabled() and not any(is_holding(b, uid) for b in books):
-        if grab_free_book(books, login["user"], token, role):
-            books = as_list(api("/api/books", token, role=role), "books", "items", "data")
-    by_id = {b.get("id"): b for b in books if isinstance(b, dict)}
+        grabbed = grab_free_book(books, user, token, role)
+        if not grabbed and role == "lead":
+            grabbed = grab_as_reviewer()
+        if grabbed:
+            books = fetch_books(token, role)
+    by_id = {b.get("id"): b for b in books}
 
     # Books I have touched before, from my review history.
     # done_dates: the first time each book shows up in my history, which

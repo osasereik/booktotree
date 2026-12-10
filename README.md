@@ -26,6 +26,15 @@ first run and is not committed:
   hours. Work done on any day counts, weekends included
 - `auto_claim` - grab the free book with the most individuals when not holding one (default true)
 
+- `reviewer_username`, `reviewer_password` - your sign-in for the reviewer
+  role (set it with the Reviewer sign-in button on the Settings tab). It is
+  used only to grab a book: when a lead is not holding a book and no lead book
+  can be taken, it signs in as reviewer, takes the free reviewer book with the
+  most individuals and signs out again. Everything else, counting included,
+  uses the main sign-in
+- `reviewer_fallback` - grab a reviewer book that way (default true; does
+  nothing until the reviewer details are saved)
+
 ## Output
 
 `records_log.csv`, `period_summary.txt`, one file per week in `weeks/` and one
