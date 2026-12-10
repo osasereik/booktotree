@@ -6,6 +6,7 @@ records_log.csv
 records_log.json
 period_summary.txt
 periods/
+weeks/
 autorun_log.txt
 
 # Python

@@ -2,9 +2,10 @@
 """
 booktotree records counter - window version
 -------------------------------------------
-Shows your current pay period (time done, time left, books done), every book
-you have worked on, and lets you change the settings and check the server on
-demand. It keeps checking on the timer while the window is open.
+Shows your progress for a week or a pay period (time done, time left, books
+done), every book you have worked on, and lets you change the settings and
+check the server on demand. It keeps checking on the timer while the window
+is open.
 
 Run:  python booktotree_gui.py      (or double-click booktotree_autorun.bat)
 Needs booktotree_counter.py in the same folder. Standard library only.
@@ -36,8 +37,7 @@ def read_cfg():
 
 
 def write_cfg(cfg):
-    for k, v in core.DEFAULTS.items():
-        cfg.setdefault(k, v)
+    core.fill_defaults(cfg)
     with open(core.CONFIG_PATH, "w", encoding="utf-8") as f:
         json.dump(cfg, f, indent=2)
 
@@ -50,10 +50,20 @@ def read_log():
         return {}
 
 
-def period_label(period):
-    start = datetime.strptime(period[0], "%Y-%m-%d")
-    end = datetime.strptime(period[1], "%Y-%m-%d")
-    return "%d - %d %s" % (start.day, end.day, start.strftime("%b %Y"))
+def span_label(span):
+    """'1 - 15 Dec 2026'; a week may run over a month or year end."""
+    start = datetime.strptime(span[0], "%Y-%m-%d")
+    end = datetime.strptime(span[1], "%Y-%m-%d")
+    if start.year != end.year:
+        return "%d %s - %d %s" % (start.day, start.strftime("%b %Y"), end.day, end.strftime("%b %Y"))
+    if start.month != end.month:
+        return "%d %s - %d %s" % (start.day, start.strftime("%b"), end.day, end.strftime("%b %Y"))
+    return "%d - %d %s" % (start.day, end.day, end.strftime("%b %Y"))
+
+
+def fmt_hours(hours):
+    """40 -> '40', 85.714 -> '85.71'."""
+    return ("%.2f" % hours).rstrip("0").rstrip(".")
 
 
 class QueueWriter:
@@ -83,7 +93,8 @@ class App(tk.Tk):
         self.paused = False
         self.next_at = None
         self.password = None          # kept in memory only if not saved
-        self.periods = []
+        self.spans = {}               # "week" / "period" -> spans in the selector
+        self.boxes = {}               # "week" / "period" -> its selector
         self.log = {}
 
         self._style()
@@ -125,7 +136,7 @@ class App(tk.Tk):
         self.tab_all = ttk.Frame(nb, padding=12)
         self.tab_settings = ttk.Frame(nb, padding=16)
         self.tab_log = ttk.Frame(nb, padding=12)
-        nb.add(self.tab_period, text="  Period  ")
+        nb.add(self.tab_period, text="  Progress  ")
         nb.add(self.tab_all, text="  All books  ")
         nb.add(self.tab_settings, text="  Settings  ")
         nb.add(self.tab_log, text="  Activity  ")
@@ -149,11 +160,17 @@ class App(tk.Tk):
         t = self.tab_period
         row = ttk.Frame(t)
         row.pack(fill="x")
-        ttk.Label(row, text="Period:").pack(side="left")
-        self.period_var = tk.StringVar()
-        self.period_box = ttk.Combobox(row, textvariable=self.period_var, state="readonly", width=22)
-        self.period_box.pack(side="left", padx=8)
-        self.period_box.bind("<<ComboboxSelected>>", lambda e: self.show_period())
+        # One selector for weeks and one for pay periods. The button beside
+        # each says which of the two the figures below are for; picking from
+        # a selector switches to it.
+        self.view = tk.StringVar(value="week")
+        for kind, text, width in (("week", "Week", 32), ("period", "Pay period", 24)):
+            ttk.Radiobutton(row, text=text, value=kind, variable=self.view,
+                            command=self.show_period).pack(side="left")
+            box = ttk.Combobox(row, state="readonly", width=width)
+            box.pack(side="left", padx=(6, 20))
+            box.bind("<<ComboboxSelected>>", lambda e, k=kind: self.pick(k))
+            self.boxes[kind] = box
 
         cards = ttk.Frame(t)
         cards.pack(fill="x", pady=(12, 8))
@@ -203,7 +220,7 @@ class App(tk.Tk):
         fields = [
             ("check_interval_minutes", "Check the server every (minutes)"),
             ("minutes_per_1000_names", "Minutes credited per 1000 individuals"),
-            ("target_hours_per_period", "Target hours per period"),
+            ("target_hours_per_week", "Target hours per week"),
         ]
         for r, (key, label) in enumerate(fields):
             ttk.Label(t, text=label).grid(row=r, column=0, sticky="w", pady=6)
@@ -398,30 +415,40 @@ class App(tk.Tk):
     # ------------------------------------------------------------- display
     def refresh(self):
         self.log = read_log()
-        current = core.period_of(datetime.now())
-        found = {current}
-        for e in self.log.values():
-            d = core.parse_when(e.get("done_at"))
-            if d:
-                found.add(core.period_of(d))
-        self.periods = sorted(found, reverse=True)
-        labels = [period_label(p) + ("  (current)" if p == current else "") for p in self.periods]
-        selected = self.period_box.current()
-        keep = self.periods_shown[selected] if selected >= 0 and getattr(self, "periods_shown", None) else current
-        self.periods_shown = self.periods
-        self.period_box.configure(values=labels)
-        self.period_box.current(self.periods.index(keep) if keep in self.periods else 0)
+        now = datetime.now()
+        for kind, (span_of, _folder) in core.SPANS.items():
+            current = span_of(now)
+            found = {current}
+            for e in self.log.values():
+                d = core.parse_when(e.get("done_at"))
+                if d:
+                    found.add(span_of(d))
+            box = self.boxes[kind]
+            shown = self.spans.get(kind, [])
+            selected = box.current()
+            keep = shown[selected] if 0 <= selected < len(shown) else current
+            spans = sorted(found, reverse=True)
+            self.spans[kind] = spans
+            box.configure(values=[span_label(s) + ("  (current)" if s == current else "") for s in spans])
+            box.current(spans.index(keep) if keep in spans else 0)
         self.show_period()
         self.show_all()
 
+    def pick(self, kind):
+        """A week or a pay period was chosen from its selector."""
+        self.view.set(kind)
+        self.show_period()
+
     def show_period(self):
-        period = self.periods[self.period_box.current()]
+        kind = self.view.get()
+        span_of = core.SPANS[kind][0]
+        period = self.spans[kind][self.boxes[kind].current()]
         rate = core.get_setting("minutes_per_1000_names")
-        target = core.get_setting("target_hours_per_period") * 60
+        target = core.target_minutes(period)
         entries = []
         for e in self.log.values():
             d = core.parse_when(e.get("done_at"))
-            if d and core.period_of(d) == period:
+            if d and span_of(d) == period:
                 entries.append(e)
         entries.sort(key=lambda e: e.get("done_at") or "")
         names = sum(e.get("individuals", 0) for e in entries)
@@ -435,10 +462,15 @@ class App(tk.Tk):
         self.c_names[0].configure(text="{:,}".format(names))
         self.c_names[1].configure(text="{:,} more to reach target".format(int(round(left / rate * 1000))))
         self.c_books[0].configure(text=str(len(entries)))
-        self.c_books[1].configure(text="target %g hrs" % (target / 60))
+        self.c_books[1].configure(text="target %s hrs" % fmt_hours(target / 60))
         pct = min(100.0, done / target * 100) if target else 0
         self.progress.configure(value=pct)
-        self.progress_label.configure(text="%.1f%% of the %g hour target" % (pct, target / 60))
+        note = ""
+        if kind == "period":
+            note = "  (%s hrs a week x %d days)" % (
+                fmt_hours(core.get_setting("target_hours_per_week")), core.span_days(period))
+        self.progress_label.configure(
+            text="%.1f%% of the %s hour target%s" % (pct, fmt_hours(target / 60), note))
 
         tree = self.period_tree
         tree.delete(*tree.get_children())
@@ -446,7 +478,7 @@ class App(tk.Tk):
             m = e.get("individuals", 0) / 1000.0 * rate
             tree.insert("", "end", values=(e.get("title"), "{:,}".format(e.get("individuals", 0)),
                                            (e.get("done_at") or "")[:10], "%.1f" % m, "%.2f" % (m / 60), "done"))
-        if period == core.period_of(datetime.now()):
+        if period == span_of(datetime.now()):
             for e in self.log.values():
                 if e.get("currently_working_on") and not e.get("done_at"):
                     m = e.get("individuals", 0) / 1000.0 * rate

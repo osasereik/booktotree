@@ -14,16 +14,20 @@ number and save; the new value is picked up after the next check, no restart.
 Outputs (next to this script):
     records_log.csv   one row per book you have worked on, with a TOTAL row
     records_log.json  the same data, used to remember books between runs
-    periods/          one file per pay period (1st-15th, 16th-end of month)
-                      listing the books done in it, with minutes and hours
-                      credited and how much is left to reach the target
-    period_summary.txt  the current period's totals at a glance
+    weeks/            one file per week (Monday-Sunday) listing the books done
+                      in it, with minutes and hours credited and how much is
+                      left to reach the target
+    periods/          the same, one file per pay period (1st-15th, 16th-end
+                      of month)
+    period_summary.txt  the current week's and period's totals at a glance
     config.json       your sign-in details and settings (created on first run)
 
 Settings in config.json:
     check_interval_minutes   how often to check the server (default 30)
     minutes_per_1000_names   time credited per 1000 individuals (default 30)
-    target_hours_per_period  hours to reach in each period (default 40)
+    target_hours_per_week    hours to reach in each week (default 40); a pay
+                             period's target is this shared out by the day,
+                             so a 15-day period is 15/7 of it
     auto_claim               true/false: when a check finds you are not
                              holding a book, grab the free book with the
                              most individuals (default true)
@@ -41,7 +45,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timedelta
 
 BASE_URL = "http://98.88.145.239"
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -49,14 +53,25 @@ CONFIG_PATH = os.path.join(HERE, "config.json")
 LOG_JSON = os.path.join(HERE, "records_log.json")
 LOG_CSV = os.path.join(HERE, "records_log.csv")
 PERIOD_DIR = os.path.join(HERE, "periods")
+WEEK_DIR = os.path.join(HERE, "weeks")
 SUMMARY_TXT = os.path.join(HERE, "period_summary.txt")
 DEFAULT_INTERVAL_MINUTES = 30
 DEFAULTS = {
     "check_interval_minutes": DEFAULT_INTERVAL_MINUTES,
     "minutes_per_1000_names": 30,
-    "target_hours_per_period": 40,
+    "target_hours_per_week": 40,
     "auto_claim": True,
 }
+RETIRED_SETTINGS = ("target_hours_per_period",)  # the target is per week now
+
+
+def fill_defaults(cfg):
+    """Add any missing settings and drop ones that are no longer used."""
+    for k, v in DEFAULTS.items():
+        cfg.setdefault(k, v)
+    for k in RETIRED_SETTINGS:
+        cfg.pop(k, None)
+    return cfg
 
 
 # ---------------------------------------------------------------- settings
@@ -87,8 +102,7 @@ def load_config():
 
     # Make sure the timer setting is always there to edit.
     if asked or any(k not in cfg for k in DEFAULTS):
-        for k, v in DEFAULTS.items():
-            cfg.setdefault(k, v)
+        fill_defaults(cfg)
         with open(CONFIG_PATH, "w", encoding="utf-8") as f:
             json.dump(cfg, f, indent=2)
 
@@ -146,68 +160,91 @@ def period_of(d):
     return (d.strftime("%Y-%m-") + "%02d" % first, d.strftime("%Y-%m-") + "%02d" % last)
 
 
+def week_of(d):
+    """(start, end) dates of the Monday-Sunday week containing d."""
+    monday = d - timedelta(days=d.weekday())
+    return (monday.strftime("%Y-%m-%d"), (monday + timedelta(days=6)).strftime("%Y-%m-%d"))
+
+
+# The two ways the work is grouped: name -> (span containing a date, folder).
+SPANS = {"week": (week_of, WEEK_DIR), "period": (period_of, PERIOD_DIR)}
+
+
+def span_days(span):
+    start, end = (datetime.strptime(s, "%Y-%m-%d") for s in span)
+    return (end - start).days + 1
+
+
+def target_minutes(span):
+    """Target for a (start, end) span: the weekly target shared out by the
+    day, so a week is the full target and a 15-day period is 15/7 of it."""
+    return get_setting("target_hours_per_week") * 60 * span_days(span) / 7.0
+
+
 def fmt_time(minutes):
     return "%d min (%.2f hrs)" % (round(minutes), minutes / 60.0)
 
 
 def write_period_files(log, now):
-    """One CSV per period; returns the summary text for the current period."""
+    """One CSV per week and per pay period; returns the summary text for the
+    current week and period."""
     rate = get_setting("minutes_per_1000_names")
-    target_min = get_setting("target_hours_per_period") * 60
+    lines = []
+    for kind, (span_of, folder) in SPANS.items():
+        groups = {}
+        for e in log.values():
+            d = parse_when(e.get("done_at"))
+            if d:
+                groups.setdefault(span_of(d), []).append(e)
+        current = span_of(now)
+        groups.setdefault(current, [])
 
-    groups = {}
+        os.makedirs(folder, exist_ok=True)
+        for span, entries in groups.items():
+            start, end = span
+            target_min = target_minutes(span)
+            entries.sort(key=lambda e: e.get("done_at") or "")
+            names = sum(e.get("individuals", 0) for e in entries)
+            done_min = names / 1000.0 * rate
+            left_min = max(0.0, target_min - done_min)
+            names_left = int(round(left_min / rate * 1000))
+
+            with open(os.path.join(folder, "%s_to_%s.csv" % (start, end)),
+                      "w", newline="", encoding="utf-8-sig") as f:
+                w = csv.writer(f)
+                w.writerow(["Book ID", "Title", "Individuals", "Date done", "Minutes credited", "Hours credited"])
+                for e in entries:
+                    m = e.get("individuals", 0) / 1000.0 * rate
+                    w.writerow([e.get("book_id"), e.get("title"), e.get("individuals"),
+                                (e.get("done_at") or "")[:10], round(m, 1), round(m / 60.0, 2)])
+                w.writerow([])
+                w.writerow(["", kind.capitalize(), "%s to %s" % (start, end)])
+                w.writerow(["", "Books done", len(entries)])
+                w.writerow(["", "Individuals", names])
+                w.writerow(["", "Minutes done", round(done_min, 1)])
+                w.writerow(["", "Hours done", round(done_min / 60.0, 2)])
+                w.writerow(["", "Target hours", round(target_min / 60.0, 2)])
+                w.writerow(["", "Minutes left", round(left_min, 1)])
+                w.writerow(["", "Hours left", round(left_min / 60.0, 2)])
+                w.writerow(["", "Individuals left to reach target", names_left])
+
+            if span == current:
+                lines += [
+                    "%s %s to %s" % (kind.capitalize(), start, end),
+                    "  Books done:   %d (%d individuals)" % (len(entries), names),
+                    "  Time done:    %s" % fmt_time(done_min),
+                    "  Target:       %s" % fmt_time(target_min),
+                    "  Time left:    %s  = about %d more individuals" % (fmt_time(left_min), names_left),
+                ]
+
     for e in log.values():
-        d = parse_when(e.get("done_at"))
-        if d:
-            groups.setdefault(period_of(d), []).append(e)
-    current = period_of(now)
-    groups.setdefault(current, [])
-
-    os.makedirs(PERIOD_DIR, exist_ok=True)
-    summary = ""
-    for (start, end), entries in groups.items():
-        entries.sort(key=lambda e: e.get("done_at") or "")
-        names = sum(e.get("individuals", 0) for e in entries)
-        done_min = names / 1000.0 * rate
-        left_min = max(0.0, target_min - done_min)
-        names_left = int(round(left_min / rate * 1000))
-
-        with open(os.path.join(PERIOD_DIR, "%s_to_%s.csv" % (start, end)),
-                  "w", newline="", encoding="utf-8-sig") as f:
-            w = csv.writer(f)
-            w.writerow(["Book ID", "Title", "Individuals", "Date done", "Minutes credited", "Hours credited"])
-            for e in entries:
-                m = e.get("individuals", 0) / 1000.0 * rate
-                w.writerow([e.get("book_id"), e.get("title"), e.get("individuals"),
-                            (e.get("done_at") or "")[:10], round(m, 1), round(m / 60.0, 2)])
-            w.writerow([])
-            w.writerow(["", "Period", "%s to %s" % (start, end)])
-            w.writerow(["", "Books done", len(entries)])
-            w.writerow(["", "Individuals", names])
-            w.writerow(["", "Minutes done", round(done_min, 1)])
-            w.writerow(["", "Hours done", round(done_min / 60.0, 2)])
-            w.writerow(["", "Target hours", round(target_min / 60.0, 2)])
-            w.writerow(["", "Minutes left", round(left_min, 1)])
-            w.writerow(["", "Hours left", round(left_min / 60.0, 2)])
-            w.writerow(["", "Individuals left to reach target", names_left])
-
-        if (start, end) == current:
-            in_progress = [e for e in log.values()
-                           if e.get("currently_working_on") and not e.get("done_at")]
-            lines = [
-                "Period %s to %s" % (start, end),
-                "  Books done:   %d (%d individuals)" % (len(entries), names),
-                "  Time done:    %s" % fmt_time(done_min),
-                "  Target:       %s" % fmt_time(target_min),
-                "  Time left:    %s  = about %d more individuals" % (fmt_time(left_min), names_left),
-            ]
-            for e in in_progress:
-                m = e.get("individuals", 0) / 1000.0 * rate
-                lines.append("  In progress (not counted yet): %s, %d individuals, worth %s"
-                             % (e.get("title"), e.get("individuals", 0), fmt_time(m)))
-            summary = "\n".join(lines)
-            with open(SUMMARY_TXT, "w", encoding="utf-8") as f:
-                f.write("Updated %s\n%s\n" % (now.strftime("%Y-%m-%d %H:%M"), summary))
+        if e.get("currently_working_on") and not e.get("done_at"):
+            m = e.get("individuals", 0) / 1000.0 * rate
+            lines.append("In progress (not counted yet): %s, %d individuals, worth %s"
+                         % (e.get("title"), e.get("individuals", 0), fmt_time(m)))
+    summary = "\n".join(lines)
+    with open(SUMMARY_TXT, "w", encoding="utf-8") as f:
+        f.write("Updated %s\n%s\n" % (now.strftime("%Y-%m-%d %H:%M"), summary))
     return summary
 
 
