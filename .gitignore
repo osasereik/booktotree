@@ -1,0 +1,13 @@
+# Sign-in details - never commit
+config.json
+
+# Your personal work records and logs
+records_log.csv
+records_log.json
+period_summary.txt
+periods/
+autorun_log.txt
+
+# Python
+__pycache__/
+*.pyc

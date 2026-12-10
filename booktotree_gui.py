@@ -1,0 +1,464 @@
+#!/usr/bin/env python3
+"""
+booktotree records counter - window version
+-------------------------------------------
+Shows your current pay period (time done, time left, books done), every book
+you have worked on, and lets you change the settings and check the server on
+demand. It keeps checking on the timer while the window is open.
+
+Run:  python booktotree_gui.py      (or double-click booktotree_autorun.bat)
+Needs booktotree_counter.py in the same folder. Standard library only.
+"""
+
+import contextlib
+import json
+import os
+import queue
+import threading
+import time
+import tkinter as tk
+from datetime import datetime
+from tkinter import messagebox, ttk
+
+import booktotree_counter as core
+
+GREEN = "#2f6b4f"
+MUTED = "#6b7280"
+BG = "#f6f5f1"
+
+
+def read_cfg():
+    try:
+        with open(core.CONFIG_PATH, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def write_cfg(cfg):
+    for k, v in core.DEFAULTS.items():
+        cfg.setdefault(k, v)
+    with open(core.CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, indent=2)
+
+
+def read_log():
+    try:
+        with open(core.LOG_JSON, encoding="utf-8") as f:
+            return json.load(f).get("books", {})
+    except (OSError, ValueError):
+        return {}
+
+
+def period_label(period):
+    start = datetime.strptime(period[0], "%Y-%m-%d")
+    end = datetime.strptime(period[1], "%Y-%m-%d")
+    return "%d - %d %s" % (start.day, end.day, start.strftime("%b %Y"))
+
+
+class QueueWriter:
+    """File-like object that sends printed text to the window's log."""
+
+    def __init__(self, q):
+        self.q = q
+
+    def write(self, text):
+        if text:
+            self.q.put(("log", text))
+
+    def flush(self):
+        pass
+
+
+class App(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title("booktotree records counter")
+        self.geometry("920x620")
+        self.minsize(760, 520)
+        self.configure(bg=BG)
+
+        self.q = queue.Queue()
+        self.busy = False
+        self.paused = False
+        self.next_at = None
+        self.password = None          # kept in memory only if not saved
+        self.periods = []
+        self.log = {}
+
+        self._style()
+        self._build()
+        self.refresh()
+        self.after(200, self._poll)
+        self.after(1000, self._tick)
+        self.after(400, self.check_now)
+
+    # ------------------------------------------------------------- layout
+    def _style(self):
+        st = ttk.Style(self)
+        if "clam" in st.theme_names():
+            st.theme_use("clam")
+        st.configure(".", background=BG, font=("Segoe UI", 10))
+        st.configure("TNotebook", background=BG)
+        st.configure("Card.TFrame", background="white", relief="solid", borderwidth=1)
+        st.configure("CardTitle.TLabel", background="white", foreground=MUTED, font=("Segoe UI", 9))
+        st.configure("CardValue.TLabel", background="white", font=("Segoe UI", 18, "bold"))
+        st.configure("CardSub.TLabel", background="white", foreground=MUTED, font=("Segoe UI", 9))
+        st.configure("Muted.TLabel", foreground=MUTED)
+        st.configure("Head.TLabel", font=("Segoe UI", 14, "bold"))
+        st.configure("Treeview", rowheight=26, fieldbackground="white", background="white")
+        st.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"))
+        st.configure("green.Horizontal.TProgressbar", background=GREEN, troughcolor="#e5e7eb")
+
+    def _build(self):
+        top = ttk.Frame(self, padding=(14, 12, 14, 4))
+        top.pack(fill="x")
+        ttk.Label(top, text="booktotree records counter", style="Head.TLabel").pack(side="left")
+        self.check_btn = ttk.Button(top, text="Check now", command=self.check_now)
+        self.check_btn.pack(side="right")
+        self.status = ttk.Label(top, text="", style="Muted.TLabel")
+        self.status.pack(side="right", padx=12)
+
+        nb = ttk.Notebook(self)
+        nb.pack(fill="both", expand=True, padx=14, pady=(4, 12))
+        self.tab_period = ttk.Frame(nb, padding=12)
+        self.tab_all = ttk.Frame(nb, padding=12)
+        self.tab_settings = ttk.Frame(nb, padding=16)
+        self.tab_log = ttk.Frame(nb, padding=12)
+        nb.add(self.tab_period, text="  Period  ")
+        nb.add(self.tab_all, text="  All books  ")
+        nb.add(self.tab_settings, text="  Settings  ")
+        nb.add(self.tab_log, text="  Activity  ")
+
+        self._build_period()
+        self._build_all()
+        self._build_settings()
+        self._build_log()
+
+    def _card(self, parent, title, col):
+        card = ttk.Frame(parent, style="Card.TFrame", padding=(12, 10))
+        card.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 8, 0))
+        ttk.Label(card, text=title, style="CardTitle.TLabel").pack(anchor="w")
+        value = ttk.Label(card, text="-", style="CardValue.TLabel")
+        value.pack(anchor="w")
+        sub = ttk.Label(card, text="", style="CardSub.TLabel")
+        sub.pack(anchor="w")
+        return value, sub
+
+    def _build_period(self):
+        t = self.tab_period
+        row = ttk.Frame(t)
+        row.pack(fill="x")
+        ttk.Label(row, text="Period:").pack(side="left")
+        self.period_var = tk.StringVar()
+        self.period_box = ttk.Combobox(row, textvariable=self.period_var, state="readonly", width=22)
+        self.period_box.pack(side="left", padx=8)
+        self.period_box.bind("<<ComboboxSelected>>", lambda e: self.show_period())
+
+        cards = ttk.Frame(t)
+        cards.pack(fill="x", pady=(12, 8))
+        for c in range(4):
+            cards.columnconfigure(c, weight=1, uniform="c")
+        self.c_done = self._card(cards, "Time done", 0)
+        self.c_left = self._card(cards, "Time left", 1)
+        self.c_names = self._card(cards, "Individuals done", 2)
+        self.c_books = self._card(cards, "Books done", 3)
+
+        self.progress = ttk.Progressbar(t, style="green.Horizontal.TProgressbar", maximum=100)
+        self.progress.pack(fill="x")
+        self.progress_label = ttk.Label(t, text="", style="Muted.TLabel")
+        self.progress_label.pack(anchor="w", pady=(2, 10))
+
+        self.period_tree = self._tree(t, [
+            ("title", "Book", 330, "w"), ("names", "Individuals", 90, "e"),
+            ("date", "Date done", 100, "center"), ("min", "Minutes", 80, "e"),
+            ("hrs", "Hours", 70, "e"), ("state", "", 110, "center")])
+        self.period_tree.tag_configure("progress", foreground=MUTED)
+
+    def _build_all(self):
+        t = self.tab_all
+        self.all_total = ttk.Label(t, text="", style="Muted.TLabel")
+        self.all_total.pack(anchor="w", pady=(0, 8))
+        self.all_tree = self._tree(t, [
+            ("title", "Book", 330, "w"), ("names", "Individuals", 90, "e"),
+            ("status", "Status on site", 120, "center"), ("date", "Date done", 100, "center"),
+            ("checked", "Last checked", 130, "center")])
+
+    def _tree(self, parent, cols):
+        frame = ttk.Frame(parent)
+        frame.pack(fill="both", expand=True)
+        tree = ttk.Treeview(frame, columns=[c[0] for c in cols], show="headings")
+        for key, text, width, anchor in cols:
+            tree.heading(key, text=text)
+            tree.column(key, width=width, anchor=anchor, stretch=(key == "title"))
+        bar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=bar.set)
+        tree.pack(side="left", fill="both", expand=True)
+        bar.pack(side="right", fill="y")
+        return tree
+
+    def _build_settings(self):
+        t = self.tab_settings
+        self.set_vars = {}
+        fields = [
+            ("check_interval_minutes", "Check the server every (minutes)"),
+            ("minutes_per_1000_names", "Minutes credited per 1000 individuals"),
+            ("target_hours_per_period", "Target hours per period"),
+        ]
+        for r, (key, label) in enumerate(fields):
+            ttk.Label(t, text=label).grid(row=r, column=0, sticky="w", pady=6)
+            var = tk.StringVar()
+            ttk.Entry(t, textvariable=var, width=10).grid(row=r, column=1, sticky="w", padx=12)
+            self.set_vars[key] = var
+        ttk.Button(t, text="Save settings", command=self.save_settings).grid(
+            row=len(fields), column=0, sticky="w", pady=(12, 24))
+
+        ttk.Separator(t).grid(row=len(fields) + 1, column=0, columnspan=3, sticky="ew")
+        self.signin_label = ttk.Label(t, text="")
+        self.signin_label.grid(row=len(fields) + 2, column=0, sticky="w", pady=(16, 6))
+        ttk.Button(t, text="Change sign-in", command=lambda: self.ask_credentials(force=True)).grid(
+            row=len(fields) + 3, column=0, sticky="w")
+        ttk.Label(t, text="Files are saved in: " + core.HERE, style="Muted.TLabel").grid(
+            row=len(fields) + 4, column=0, columnspan=3, sticky="w", pady=(24, 0))
+        self.load_settings()
+
+    def _build_log(self):
+        self.log_text = tk.Text(self.tab_log, wrap="word", state="disabled", bg="white",
+                                relief="solid", borderwidth=1, font=("Consolas", 9))
+        self.log_text.pack(fill="both", expand=True)
+
+    # ----------------------------------------------------------- settings
+    def load_settings(self):
+        cfg = read_cfg()
+        for key, var in self.set_vars.items():
+            var.set("%g" % float(cfg.get(key, core.DEFAULTS[key])))
+        user = cfg.get("username")
+        self.signin_label.configure(
+            text=("Signing in as: %s (%s)" % (user, cfg.get("role", "lead"))) if user else "Not signed in yet")
+
+    def save_settings(self):
+        cfg = read_cfg()
+        try:
+            values = {k: float(v.get()) for k, v in self.set_vars.items()}
+        except ValueError:
+            messagebox.showerror("Settings", "Please enter numbers only.")
+            return
+        if any(v <= 0 for v in values.values()) or values["check_interval_minutes"] < 1:
+            messagebox.showerror("Settings", "Values must be above zero, and the timer at least 1 minute.")
+            return
+        cfg.update({k: (int(v) if v == int(v) else v) for k, v in values.items()})
+        write_cfg(cfg)
+        if self.next_at:
+            self.next_at = time.time() + values["check_interval_minutes"] * 60
+        core.write_period_files(read_log(), datetime.now())
+        self.refresh()
+        self.status.configure(text="Settings saved")
+
+    def ask_credentials(self, force=False):
+        """Returns (username, password, role) or None if cancelled."""
+        cfg = read_cfg()
+        password = cfg.get("password") or self.password
+        if cfg.get("username") and password and not force:
+            return cfg["username"], password, cfg.get("role", "lead")
+
+        win = tk.Toplevel(self)
+        win.title("Sign in to booktotree")
+        win.transient(self)
+        win.grab_set()
+        win.resizable(False, False)
+        body = ttk.Frame(win, padding=18)
+        body.pack()
+        user_var = tk.StringVar(value=cfg.get("username", ""))
+        pass_var = tk.StringVar()
+        role_var = tk.StringVar(value=cfg.get("role", "lead"))
+        save_var = tk.BooleanVar(value=True)
+        ttk.Label(body, text="Username or email").grid(row=0, column=0, sticky="w", pady=4)
+        user_entry = ttk.Entry(body, textvariable=user_var, width=28)
+        user_entry.grid(row=0, column=1, padx=8)
+        ttk.Label(body, text="Password").grid(row=1, column=0, sticky="w", pady=4)
+        pass_entry = ttk.Entry(body, textvariable=pass_var, show="*", width=28)
+        pass_entry.grid(row=1, column=1, padx=8)
+        ttk.Label(body, text="Sign in as").grid(row=2, column=0, sticky="w", pady=4)
+        ttk.Combobox(body, textvariable=role_var, state="readonly", width=12,
+                     values=["lead", "reviewer", "admin"]).grid(row=2, column=1, sticky="w", padx=8)
+        ttk.Checkbutton(body, text="Remember on this laptop (saved in config.json)",
+                        variable=save_var).grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 12))
+        result = {}
+
+        def ok(*_):
+            if not user_var.get().strip() or not pass_var.get():
+                return
+            result["v"] = (user_var.get().strip(), pass_var.get(), role_var.get())
+            win.destroy()
+
+        ttk.Button(body, text="Sign in", command=ok).grid(row=4, column=1, sticky="e")
+        win.bind("<Return>", ok)
+        (pass_entry if user_var.get() else user_entry).focus_set()
+        self.wait_window(win)
+
+        if "v" not in result:
+            return None
+        username, password, role = result["v"]
+        cfg.update({"username": username, "role": role})
+        if save_var.get():
+            cfg["password"] = password
+            self.password = None
+        else:
+            cfg.pop("password", None)
+            self.password = password
+        write_cfg(cfg)
+        self.load_settings()
+        self.paused = False
+        if force:
+            self.after(100, self.check_now)
+        return username, password, role
+
+    # ------------------------------------------------------------ checking
+    def check_now(self):
+        if self.busy:
+            return
+        creds = self.ask_credentials()
+        if not creds:
+            self.paused = True
+            self.status.configure(text="Not signed in - open Settings to sign in")
+            return
+        self.busy = True
+        self.check_btn.configure(state="disabled")
+        self.status.configure(text="Checking the server...")
+        self.q.put(("log", "=== Check at %s ===\n" % datetime.now().strftime("%Y-%m-%d %H:%M")))
+        threading.Thread(target=self._worker, args=creds, daemon=True).start()
+
+    def _worker(self, username, password, role):
+        try:
+            with contextlib.redirect_stdout(QueueWriter(self.q)):
+                core.run_once(username, password, role)
+            self.q.put(("done", None))
+        except core.SignInRejected as e:
+            self.q.put(("rejected", str(e)))
+        except Exception as e:  # keep the window alive whatever happens
+            self.q.put(("error", str(e)))
+
+    def _poll(self):
+        try:
+            while True:
+                kind, payload = self.q.get_nowait()
+                if kind == "log":
+                    self._append_log(payload)
+                else:
+                    self._finished(kind, payload)
+        except queue.Empty:
+            pass
+        self.after(200, self._poll)
+
+    def _finished(self, kind, payload):
+        self.busy = False
+        self.check_btn.configure(state="normal")
+        self.next_at = time.time() + core.get_interval() * 60
+        stamp = datetime.now().strftime("%H:%M")
+        if kind == "done":
+            self.last_msg = "Last check %s" % stamp
+            self.refresh()
+        elif kind == "rejected":
+            self.paused = True
+            self.last_msg = "Sign-in rejected"
+            self._append_log("Sign-in was rejected: %s\n" % payload)
+            messagebox.showerror("Sign-in rejected",
+                                 "The server did not accept the username or password.\n"
+                                 "Open Settings and choose Change sign-in.")
+        else:
+            self.last_msg = "Check failed at %s (will retry)" % stamp
+            self._append_log("Error: %s\n" % payload)
+        self._append_log("\n")
+
+    def _tick(self):
+        if not self.busy:
+            msg = getattr(self, "last_msg", "")
+            if self.paused:
+                self.status.configure(text=msg or "Paused")
+            elif self.next_at:
+                left = int(self.next_at - time.time())
+                if left <= 0:
+                    self.check_now()
+                else:
+                    self.status.configure(text="%s  |  next check in %d:%02d" % (msg, left // 60, left % 60))
+        self.after(1000, self._tick)
+
+    def _append_log(self, text):
+        self.log_text.configure(state="normal")
+        self.log_text.insert("end", text)
+        self.log_text.see("end")
+        self.log_text.configure(state="disabled")
+
+    # ------------------------------------------------------------- display
+    def refresh(self):
+        self.log = read_log()
+        current = core.period_of(datetime.now())
+        found = {current}
+        for e in self.log.values():
+            d = core.parse_when(e.get("done_at"))
+            if d:
+                found.add(core.period_of(d))
+        self.periods = sorted(found, reverse=True)
+        labels = [period_label(p) + ("  (current)" if p == current else "") for p in self.periods]
+        selected = self.period_box.current()
+        keep = self.periods_shown[selected] if selected >= 0 and getattr(self, "periods_shown", None) else current
+        self.periods_shown = self.periods
+        self.period_box.configure(values=labels)
+        self.period_box.current(self.periods.index(keep) if keep in self.periods else 0)
+        self.show_period()
+        self.show_all()
+
+    def show_period(self):
+        period = self.periods[self.period_box.current()]
+        rate = core.get_setting("minutes_per_1000_names")
+        target = core.get_setting("target_hours_per_period") * 60
+        entries = []
+        for e in self.log.values():
+            d = core.parse_when(e.get("done_at"))
+            if d and core.period_of(d) == period:
+                entries.append(e)
+        entries.sort(key=lambda e: e.get("done_at") or "")
+        names = sum(e.get("individuals", 0) for e in entries)
+        done = names / 1000.0 * rate
+        left = max(0.0, target - done)
+
+        self.c_done[0].configure(text="%.2f hrs" % (done / 60))
+        self.c_done[1].configure(text="%d minutes" % round(done))
+        self.c_left[0].configure(text="%.2f hrs" % (left / 60))
+        self.c_left[1].configure(text="%d minutes" % round(left))
+        self.c_names[0].configure(text="{:,}".format(names))
+        self.c_names[1].configure(text="{:,} more to reach target".format(int(round(left / rate * 1000))))
+        self.c_books[0].configure(text=str(len(entries)))
+        self.c_books[1].configure(text="target %g hrs" % (target / 60))
+        pct = min(100.0, done / target * 100) if target else 0
+        self.progress.configure(value=pct)
+        self.progress_label.configure(text="%.1f%% of the %g hour target" % (pct, target / 60))
+
+        tree = self.period_tree
+        tree.delete(*tree.get_children())
+        for e in entries:
+            m = e.get("individuals", 0) / 1000.0 * rate
+            tree.insert("", "end", values=(e.get("title"), "{:,}".format(e.get("individuals", 0)),
+                                           (e.get("done_at") or "")[:10], "%.1f" % m, "%.2f" % (m / 60), "done"))
+        if period == core.period_of(datetime.now()):
+            for e in self.log.values():
+                if e.get("currently_working_on") and not e.get("done_at"):
+                    m = e.get("individuals", 0) / 1000.0 * rate
+                    tree.insert("", "end", tags=("progress",), values=(
+                        e.get("title"), "{:,}".format(e.get("individuals", 0)), "",
+                        "%.1f" % m, "%.2f" % (m / 60), "in progress"))
+
+    def show_all(self):
+        tree = self.all_tree
+        tree.delete(*tree.get_children())
+        rows = sorted(self.log.values(), key=lambda e: (e.get("done_at") or "9999"), reverse=True)
+        for e in rows:
+            status = "working on it" if e.get("currently_working_on") else (e.get("status") or "")
+            tree.insert("", "end", values=(e.get("title"), "{:,}".format(e.get("individuals", 0)), status,
+                                           (e.get("done_at") or "")[:10], e.get("last_checked", "")))
+        total = sum(e.get("individuals", 0) for e in rows)
+        self.all_total.configure(text="{} books, {:,} individuals in total".format(len(rows), total))
+
+
+if __name__ == "__main__":
+    App().mainloop()
