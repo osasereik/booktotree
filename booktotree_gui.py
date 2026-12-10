@@ -210,16 +210,20 @@ class App(tk.Tk):
             var = tk.StringVar()
             ttk.Entry(t, textvariable=var, width=10).grid(row=r, column=1, sticky="w", padx=12)
             self.set_vars[key] = var
+        self.auto_claim_var = tk.BooleanVar()
+        ttk.Checkbutton(t, variable=self.auto_claim_var,
+                        text="Grab a free book automatically when I am not holding one").grid(
+            row=len(fields), column=0, columnspan=3, sticky="w", pady=(10, 0))
         ttk.Button(t, text="Save settings", command=self.save_settings).grid(
-            row=len(fields), column=0, sticky="w", pady=(12, 24))
+            row=len(fields) + 1, column=0, sticky="w", pady=(12, 24))
 
-        ttk.Separator(t).grid(row=len(fields) + 1, column=0, columnspan=3, sticky="ew")
+        ttk.Separator(t).grid(row=len(fields) + 2, column=0, columnspan=3, sticky="ew")
         self.signin_label = ttk.Label(t, text="")
-        self.signin_label.grid(row=len(fields) + 2, column=0, sticky="w", pady=(16, 6))
+        self.signin_label.grid(row=len(fields) + 3, column=0, sticky="w", pady=(16, 6))
         ttk.Button(t, text="Change sign-in", command=lambda: self.ask_credentials(force=True)).grid(
-            row=len(fields) + 3, column=0, sticky="w")
+            row=len(fields) + 4, column=0, sticky="w")
         ttk.Label(t, text="Files are saved in: " + core.HERE, style="Muted.TLabel").grid(
-            row=len(fields) + 4, column=0, columnspan=3, sticky="w", pady=(24, 0))
+            row=len(fields) + 5, column=0, columnspan=3, sticky="w", pady=(24, 0))
         self.load_settings()
 
     def _build_log(self):
@@ -232,6 +236,7 @@ class App(tk.Tk):
         cfg = read_cfg()
         for key, var in self.set_vars.items():
             var.set("%g" % float(cfg.get(key, core.DEFAULTS[key])))
+        self.auto_claim_var.set(bool(cfg.get("auto_claim", core.DEFAULTS["auto_claim"])))
         user = cfg.get("username")
         self.signin_label.configure(
             text=("Signing in as: %s (%s)" % (user, cfg.get("role", "lead"))) if user else "Not signed in yet")
@@ -247,6 +252,7 @@ class App(tk.Tk):
             messagebox.showerror("Settings", "Values must be above zero, and the timer at least 1 minute.")
             return
         cfg.update({k: (int(v) if v == int(v) else v) for k, v in values.items()})
+        cfg["auto_claim"] = bool(self.auto_claim_var.get())
         write_cfg(cfg)
         if self.next_at:
             self.next_at = time.time() + values["check_interval_minutes"] * 60

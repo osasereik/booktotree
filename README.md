@@ -20,6 +20,7 @@ first run and is not committed:
 - `check_interval_minutes` - how often to check the server (default 30)
 - `minutes_per_1000_names` - time credited per 1000 individuals (default 30)
 - `target_hours_per_period` - hours to reach in each period (default 40)
+- `auto_claim` - grab the longest-waiting free book when not holding one (default true)
 
 ## Output
 

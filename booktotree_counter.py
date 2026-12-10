@@ -24,6 +24,9 @@ Settings in config.json:
     check_interval_minutes   how often to check the server (default 30)
     minutes_per_1000_names   time credited per 1000 individuals (default 30)
     target_hours_per_period  hours to reach in each period (default 40)
+    auto_claim               true/false: when a check finds you are not
+                             holding a book, grab the free book that has
+                             waited longest (default true)
 
 Uses only the Python standard library (Python 3.8+).
 """
@@ -52,6 +55,7 @@ DEFAULTS = {
     "check_interval_minutes": DEFAULT_INTERVAL_MINUTES,
     "minutes_per_1000_names": 30,
     "target_hours_per_period": 40,
+    "auto_claim": True,
 }
 
 
@@ -108,6 +112,14 @@ def get_setting(key):
     except (OSError, ValueError, TypeError):
         return DEFAULTS[key]
     return value if value > 0 else DEFAULTS[key]
+
+
+def auto_claim_enabled():
+    try:
+        with open(CONFIG_PATH, encoding="utf-8") as f:
+            return bool(json.load(f).get("auto_claim", DEFAULTS["auto_claim"]))
+    except (OSError, ValueError):
+        return DEFAULTS["auto_claim"]
 
 
 # ----------------------------------------------------------------- periods
@@ -248,6 +260,57 @@ def is_current(book, uid):
     return False
 
 
+def is_holding(book, uid):
+    """Current, or handed back to me to fix - either way I have work."""
+    returned = book.get("returned") or {}
+    return is_current(book, uid) or returned.get("toReviewerId") == uid
+
+
+def free_books(books, user, role):
+    """Books nobody holds that this account may take, longest-waiting first.
+
+    Lead: volumes a reviewer has finished that are awaiting a lead (and that
+    I did not review myself). Reviewer: volumes nobody has started.
+    """
+    uid = user.get("id")
+    out = []
+    for b in books:
+        if b.get("lock") or b.get("skipped") is True:
+            continue
+        if ((b.get("extractorFlag") or {}).get("state") or "none") != "none":
+            continue
+        if role == "lead":
+            if b.get("review") not in ("reviewer_approved", "reviewer_rejected"):
+                continue
+            if b.get("reviewerId") == uid:
+                continue
+            if user.get("person") and b.get("reviewerPerson") == user.get("person"):
+                continue
+        elif b.get("review") != "not_started":
+            continue
+        out.append(b)
+    out.sort(key=lambda b: (b.get("reviewerAt") or "9999", str(b.get("title"))))
+    return out
+
+
+def grab_free_book(books, user, token, role):
+    """Claim one free book. Returns True if a book was taken."""
+    candidates = free_books(books, user, role)
+    if not candidates:
+        print("Not holding a book, and no free book is available right now.")
+        return False
+    for b in candidates[:3]:  # someone may take one a moment before us
+        try:
+            api("/api/books/%s/claim" % b["id"], token, body={}, role=role)
+        except RuntimeError as e:
+            print("  could not take %r: %s" % (b.get("title"), e))
+            continue
+        print("Grabbed a free book for you: %s" % (b.get("title") or b["id"]))
+        return True
+    print("Not holding a book, and the free books could not be taken.")
+    return False
+
+
 def is_mine(book, uid):
     """True when my user id is attached to the book in any working role."""
     tree = book.get("tree") or {}
@@ -288,6 +351,11 @@ def run_once(username, password, role):
     print("Signed in as %s (%s)" % (login["user"].get("name") or username, role))
 
     books = as_list(api("/api/books", token, role=role), "books", "items", "data")
+    books = [b for b in books if isinstance(b, dict)]
+
+    if auto_claim_enabled() and not any(is_holding(b, uid) for b in books):
+        if grab_free_book(books, login["user"], token, role):
+            books = as_list(api("/api/books", token, role=role), "books", "items", "data")
     by_id = {b.get("id"): b for b in books if isinstance(b, dict)}
 
     # Books I have touched before, from my review history.
