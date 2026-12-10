@@ -20,7 +20,10 @@ window still works, but it stops when it is closed.
 
 import contextlib
 import json
+import os
 import queue
+import subprocess
+import sys
 import threading
 import time
 import tkinter as tk
@@ -63,6 +66,32 @@ W_TRACK = "#1f3a23"
 
 read_cfg = core.read_config
 write_cfg = core.write_config
+
+CODE_DIR = os.path.dirname(os.path.abspath(__file__))
+CODE_FILES = [os.path.join(CODE_DIR, name) for name in ("booktotree_gui.py", "booktotree_counter.py")]
+
+
+def code_stamp():
+    """When the app's own files were last changed. A copy that is running
+    compares this with what it started from to tell when it is out of date."""
+    newest = 0.0
+    for path in CODE_FILES:
+        try:
+            newest = max(newest, os.path.getmtime(path))
+        except OSError:
+            pass
+    return newest
+
+
+def code_is_sound():
+    """True if the files on disk would start: checked before switching to them."""
+    try:
+        for path in CODE_FILES:
+            with open(path, encoding="utf-8") as f:
+                compile(f.read(), path, "exec")
+    except (OSError, SyntaxError, ValueError):
+        return False
+    return True
 
 
 def read_log():
@@ -266,6 +295,10 @@ class App(tk.Tk):
         self.tray_hint_shown = False
         self.widget = None            # the floating panel, when switched on
         self.widget_on = False
+        self.lock = lock              # held while running, so there is only one copy
+        self.code_stamp = code_stamp()   # the version of the files this copy started from
+        self.restart_wanted = False
+        self.gone = False             # the window has been destroyed
 
         self._style()
         self._build()
@@ -278,7 +311,7 @@ class App(tk.Tk):
         self._update_tray()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         if lock:  # a second copy being started brings this window forward instead
-            core.answer_other_copies(lock, lambda: self.q.put(("show", None)))
+            core.answer_other_copies(lock, lambda: self.q.put(("launched", None)))
         self.after(200, self._poll)
         self.after(1000, self._tick)
         self.after(400, self.check_now)
@@ -351,6 +384,8 @@ class App(tk.Tk):
         ttk.Label(top, text="booktotree", style="Head.TLabel").pack(side="left")
         ttk.Label(top, text="records counter", style="Muted.TLabel",
                   font=("Segoe UI", 11)).pack(side="left", padx=(8, 0), pady=(4, 0))
+        # Closing the window only hides it, so stopping the app needs its own button.
+        ttk.Button(top, text="Quit", command=self.destroy).pack(side="right", padx=(8, 0))
         self.check_btn = ttk.Button(top, text="Check now", style="Accent.TButton", command=self.check_now)
         self.check_btn.pack(side="right")
         self.status = ttk.Label(top, text="", style="Muted.TLabel")
@@ -647,7 +682,36 @@ class App(tk.Tk):
         else:
             self.destroy()
 
+    def launched_again(self):
+        """The app was started while this copy is running. Normally that just
+        brings the window forward; if the files have been updated since this
+        copy started, it makes way for the new version instead."""
+        if code_stamp() == self.code_stamp:
+            self.show_window()
+        elif not code_is_sound():
+            self.show_window()
+            self._append_log("An update was found but it has an error in it, so this copy keeps running.\n\n")
+        elif self.busy:   # let the check that is running finish first
+            self.restart_wanted = True
+            self.show_window()
+            self._append_log("Updated version found: restarting when this check finishes.\n\n")
+        else:
+            self.restart()
+
+    def restart(self):
+        """Close this copy and start the app afresh from the files on disk."""
+        self._append_log("Updated version found: restarting.\n\n")
+        if self.lock:   # let go of the "already running" lock so the new copy can take it
+            try:
+                self.lock.close()
+            except OSError:
+                pass
+            self.lock = None
+        self.destroy()
+        subprocess.Popen([sys.executable, CODE_FILES[0]], cwd=CODE_DIR)
+
     def destroy(self):
+        self.gone = True
         if self.tray:
             tray, self.tray = self.tray, None
             try:
@@ -953,17 +1017,22 @@ class App(tk.Tk):
                 kind, payload = self.q.get_nowait()
                 if kind == "log":
                     self._append_log(payload)
-                elif kind == "show":      # from the icon, or a second copy being started
+                elif kind == "show":      # from the icon by the clock
                     self.show_window()
+                elif kind == "launched":  # the app was started again
+                    self.launched_again()
                 elif kind == "check":
                     self.check_now()
                 elif kind == "widget":    # the tick in the icon's menu
                     self.set_widget(not core.flag("show_widget"))
                 elif kind == "quit":
                     self.destroy()
-                    return
                 else:
                     self._finished(kind, payload)
+                    if self.restart_wanted and not self.gone:
+                        self.restart()
+                if self.gone:
+                    return
         except queue.Empty:
             pass
         self.after(200, self._poll)
