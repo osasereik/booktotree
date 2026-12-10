@@ -20,9 +20,10 @@ first run and is not committed:
 
 - `check_interval_minutes` - how often to check the server (default 30)
 - `minutes_per_1000_names` - time credited per 1000 individuals (default 30)
-- `target_hours_per_week` - hours to reach in each week (default 40). A pay
-  period's target is this shared out by the day: a 15-day period is 15/7 of
-  it, 85.71 hours
+- `target_hours_per_week` - hours to reach in each week (default 40), taken as
+  five working days, Monday to Friday (8 hours a day). A pay period's target
+  is 8 hours for each weekday in it, so 1-15 Dec 2026 (11 weekdays) is 88
+  hours. Work done on any day counts, weekends included
 - `auto_claim` - grab the free book with the most individuals when not holding one (default true)
 
 ## Output

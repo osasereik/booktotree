@@ -25,9 +25,11 @@ Outputs (next to this script):
 Settings in config.json:
     check_interval_minutes   how often to check the server (default 30)
     minutes_per_1000_names   time credited per 1000 individuals (default 30)
-    target_hours_per_week    hours to reach in each week (default 40); a pay
-                             period's target is this shared out by the day,
-                             so a 15-day period is 15/7 of it
+    target_hours_per_week    hours to reach in each week (default 40), taken
+                             as five working days, Monday to Friday (8 hrs
+                             a day). A pay period's target is one day's
+                             share for each weekday in it. Work done on any
+                             day counts, weekends included.
     auto_claim               true/false: when a check finds you are not
                              holding a book, grab the free book with the
                              most individuals (default true)
@@ -170,15 +172,19 @@ def week_of(d):
 SPANS = {"week": (week_of, WEEK_DIR), "period": (period_of, PERIOD_DIR)}
 
 
-def span_days(span):
+def span_weekdays(span):
+    """How many Monday-Friday days fall in a (start, end) span."""
     start, end = (datetime.strptime(s, "%Y-%m-%d") for s in span)
-    return (end - start).days + 1
+    days = (end - start).days + 1
+    return sum(1 for i in range(days) if (start + timedelta(days=i)).weekday() < 5)
 
 
 def target_minutes(span):
-    """Target for a (start, end) span: the weekly target shared out by the
-    day, so a week is the full target and a 15-day period is 15/7 of it."""
-    return get_setting("target_hours_per_week") * 60 * span_days(span) / 7.0
+    """Target for a (start, end) span. The weekly target is five working
+    days, Monday to Friday (40 hrs = 8 hrs a day), so a span's target is one
+    day's share for each weekday in it. The work itself can be done on any
+    day; weekends just don't add to the target."""
+    return get_setting("target_hours_per_week") * 60 * span_weekdays(span) / 5.0
 
 
 def fmt_time(minutes):

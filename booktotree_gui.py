@@ -467,8 +467,8 @@ class App(tk.Tk):
         self.progress.configure(value=pct)
         note = ""
         if kind == "period":
-            note = "  (%s hrs a week x %d days)" % (
-                fmt_hours(core.get_setting("target_hours_per_week")), core.span_days(period))
+            note = "  (%s hrs a day x %d weekdays)" % (
+                fmt_hours(core.get_setting("target_hours_per_week") / 5.0), core.span_weekdays(period))
         self.progress_label.configure(
             text="%.1f%% of the %s hour target%s" % (pct, fmt_hours(target / 60), note))
 
