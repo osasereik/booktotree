@@ -25,8 +25,8 @@ Settings in config.json:
     minutes_per_1000_names   time credited per 1000 individuals (default 30)
     target_hours_per_period  hours to reach in each period (default 40)
     auto_claim               true/false: when a check finds you are not
-                             holding a book, grab the free book that has
-                             waited longest (default true)
+                             holding a book, grab the free book with the
+                             most individuals (default true)
 
 Uses only the Python standard library (Python 3.8+).
 """
@@ -267,7 +267,7 @@ def is_holding(book, uid):
 
 
 def free_books(books, user, role):
-    """Books nobody holds that this account may take, longest-waiting first.
+    """Books nobody holds that this account may take, biggest first.
 
     Lead: volumes a reviewer has finished that are awaiting a lead (and that
     I did not review myself). Reviewer: volumes nobody has started.
@@ -289,7 +289,12 @@ def free_books(books, user, role):
         elif b.get("review") != "not_started":
             continue
         out.append(b)
-    out.sort(key=lambda b: (b.get("reviewerAt") or "9999", str(b.get("title"))))
+    def size(b):
+        n = b.get("people")
+        return len(n) if isinstance(n, list) else (n if isinstance(n, (int, float)) else 0)
+
+    # Most individuals first; ties go to the one that has waited longest.
+    out.sort(key=lambda b: (-size(b), b.get("reviewerAt") or "9999", str(b.get("title"))))
     return out
 
 
@@ -305,7 +310,8 @@ def grab_free_book(books, user, token, role):
         except RuntimeError as e:
             print("  could not take %r: %s" % (b.get("title"), e))
             continue
-        print("Grabbed a free book for you: %s" % (b.get("title") or b["id"]))
+        print("Grabbed a free book for you: %s (%s individuals)"
+              % (b.get("title") or b["id"], b.get("people", "?")))
         return True
     print("Not holding a book, and the free books could not be taken.")
     return False
