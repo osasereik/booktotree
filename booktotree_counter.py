@@ -20,7 +20,9 @@ Outputs (next to this script):
     periods/          the same, one file per pay period (1st-15th, 16th-end
                       of month)
     period_summary.txt  the current week's and period's totals at a glance
-    config.json       your sign-in details and settings (created on first run)
+    config.json       your settings and usernames (created on first run).
+                      Passwords are not in it: they are kept in Windows
+                      Credential Manager.
 
 Settings in config.json:
     check_interval_minutes   how often to check the server (default 30)
@@ -39,12 +41,22 @@ Settings in config.json:
                              script signs in as reviewer, takes a free
                              reviewer book and signs out again. Everything
                              else, counting included, uses the main sign-in.
-                             Set them in the window's Settings tab.
+                             Set them in the window's Settings tab; the
+                             password is kept in Windows Credential Manager.
     reviewer_fallback        true/false: grab a reviewer book that way
                              (default true; does nothing until the reviewer
                              details are saved)
+    min_book_individuals     smallest and largest book to grab, counted in
+    max_book_individuals     individuals (default 0 = no limit)
+    days_off                 dates, as ["2026-12-25", ...], that are holidays
+                             or leave: they take 8 hrs each off the target
+    notify_on_grab           window only: show a Windows notification when a
+                             book is grabbed (default true)
+    close_to_tray            window only: closing the window keeps it running
+                             as an icon by the clock (default true)
 
-Uses only the Python standard library (Python 3.8+).
+Only one copy runs on a timer at a time: starting a second one brings up the
+first instead. Uses only the Python standard library (Python 3.8+).
 """
 
 import calendar
@@ -53,7 +65,9 @@ import getpass
 import json
 import os
 import re
+import socket
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -67,6 +81,8 @@ LOG_CSV = os.path.join(HERE, "records_log.csv")
 PERIOD_DIR = os.path.join(HERE, "periods")
 WEEK_DIR = os.path.join(HERE, "weeks")
 SUMMARY_TXT = os.path.join(HERE, "period_summary.txt")
+ACTIVITY_LOG = os.path.join(HERE, "activity_log.txt")
+INSTANCE_PORT = 47631  # this computer only; shows whether a copy is already running
 DEFAULT_INTERVAL_MINUTES = 30
 DEFAULTS = {
     "check_interval_minutes": DEFAULT_INTERVAL_MINUTES,
@@ -74,6 +90,10 @@ DEFAULTS = {
     "target_hours_per_week": 40,
     "auto_claim": True,
     "reviewer_fallback": True,
+    "min_book_individuals": 0,  # 0 = no limit
+    "max_book_individuals": 0,  # 0 = no limit
+    "notify_on_grab": True,
+    "close_to_tray": True,
 }
 RETIRED_SETTINGS = ("target_hours_per_period",)  # the target is per week now
 
@@ -82,21 +102,41 @@ def fill_defaults(cfg):
     """Add any missing settings and drop ones that are no longer used."""
     for k, v in DEFAULTS.items():
         cfg.setdefault(k, v)
+    cfg.setdefault("days_off", [])
     for k in RETIRED_SETTINGS:
         cfg.pop(k, None)
     return cfg
 
 
 # ---------------------------------------------------------------- settings
-def load_config():
-    """Username / password / role from env vars, config.json, or a prompt."""
-    cfg = {}
-    if os.path.exists(CONFIG_PATH):
+def read_config():
+    try:
         with open(CONFIG_PATH, encoding="utf-8") as f:
             cfg = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def write_json(path, data):
+    """Write through a temporary file, so a crash can't leave half a file."""
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, path)
+
+
+def write_config(cfg):
+    write_json(CONFIG_PATH, fill_defaults(cfg))
+
+
+def load_config():
+    """Username / password / role from env vars, the saved sign-in, or a prompt."""
+    saved = saved_password("password")  # first: it may tidy config.json
+    cfg = read_config()
 
     username = os.environ.get("BOOKTOTREE_USERNAME") or cfg.get("username")
-    password = os.environ.get("BOOKTOTREE_PASSWORD") or cfg.get("password")
+    password = os.environ.get("BOOKTOTREE_PASSWORD") or saved
     role = os.environ.get("BOOKTOTREE_ROLE") or cfg.get("role") or "lead"
 
     asked = False
@@ -108,16 +148,18 @@ def load_config():
         asked = True
 
     if asked:
-        answer = input("Save these in config.json so you aren't asked again? [y/N] ")
+        answer = input("Save these so you aren't asked again (password goes in %s)? [y/N] "
+                       % password_store())
         if answer.strip().lower().startswith("y"):
-            cfg.update({"username": username, "password": password, "role": role})
-            print("Saving to", CONFIG_PATH)
+            cfg.update({"username": username, "role": role})
+            write_config(cfg)
+            save_password("password", username, password)
+            cfg = read_config()
+            print("Saved.")
 
-    # Make sure the timer setting is always there to edit.
-    if asked or any(k not in cfg for k in DEFAULTS):
-        fill_defaults(cfg)
-        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, indent=2)
+    # Make sure every setting is there to edit.
+    if any(k not in cfg for k in DEFAULTS):
+        write_config(cfg)
 
     return username, password, role
 
@@ -125,43 +167,263 @@ def load_config():
 def get_interval():
     """Minutes between checks, re-read from config.json before every wait."""
     try:
-        with open(CONFIG_PATH, encoding="utf-8") as f:
-            minutes = float(json.load(f).get("check_interval_minutes", DEFAULT_INTERVAL_MINUTES))
-    except (OSError, ValueError, TypeError):
+        minutes = float(read_config().get("check_interval_minutes", DEFAULT_INTERVAL_MINUTES))
+    except (ValueError, TypeError):
         return DEFAULT_INTERVAL_MINUTES
     return minutes if minutes >= 1 else 1  # never faster than once a minute
 
 
 def get_setting(key):
     try:
-        with open(CONFIG_PATH, encoding="utf-8") as f:
-            value = float(json.load(f).get(key, DEFAULTS[key]))
-    except (OSError, ValueError, TypeError):
+        value = float(read_config().get(key, DEFAULTS[key]))
+    except (ValueError, TypeError):
         return DEFAULTS[key]
     return value if value > 0 else DEFAULTS[key]
 
 
+def flag(key):
+    """An on/off setting."""
+    return bool(read_config().get(key, DEFAULTS[key]))
+
+
 def auto_claim_enabled():
-    try:
-        with open(CONFIG_PATH, encoding="utf-8") as f:
-            return bool(json.load(f).get("auto_claim", DEFAULTS["auto_claim"]))
-    except (OSError, ValueError):
-        return DEFAULTS["auto_claim"]
+    return flag("auto_claim")
 
 
 def reviewer_sign_in():
     """(username, password) of the reviewer sign-in, or None when it is
     switched off or the details have not been saved."""
-    try:
-        with open(CONFIG_PATH, encoding="utf-8") as f:
-            cfg = json.load(f)
-    except (OSError, ValueError):
-        cfg = {}
-    if not cfg.get("reviewer_fallback", DEFAULTS["reviewer_fallback"]):
+    if not flag("reviewer_fallback"):
         return None
-    username = os.environ.get("BOOKTOTREE_REVIEWER_USERNAME") or cfg.get("reviewer_username")
-    password = os.environ.get("BOOKTOTREE_REVIEWER_PASSWORD") or cfg.get("reviewer_password")
+    saved = saved_password("reviewer_password")
+    username = os.environ.get("BOOKTOTREE_REVIEWER_USERNAME") or read_config().get("reviewer_username")
+    password = os.environ.get("BOOKTOTREE_REVIEWER_PASSWORD") or saved
     return (username, password) if username and password else None
+
+
+def days_off():
+    """The dates (YYYY-MM-DD) marked as days off: holidays, leave."""
+    out = set()
+    for d in read_config().get("days_off") or []:
+        try:
+            out.add(datetime.strptime(str(d), "%Y-%m-%d").strftime("%Y-%m-%d"))
+        except ValueError:
+            pass
+    return out
+
+
+# --------------------------------------------------------------- passwords
+# Passwords are kept in Windows Credential Manager (Control Panel > Credential
+# Manager > Windows Credentials), not in config.json. A password that an
+# older version left in config.json is moved across the first time it is
+# needed. On a computer without Credential Manager they stay in config.json.
+CRED_PREFIX = "booktotree"
+CRED_LABELS = {"password": "sign-in", "reviewer_password": "reviewer sign-in"}
+CRED_USER_KEYS = {"password": "username", "reviewer_password": "reviewer_username"}
+_cred_cache = {}
+
+
+def _cred_api():
+    """(ctypes, advapi32, CREDENTIAL) ready to use, or None off Windows."""
+    if "api" not in _cred_cache:
+        found = None
+        if os.name == "nt":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                class CREDENTIAL(ctypes.Structure):
+                    _fields_ = [
+                        ("Flags", wintypes.DWORD), ("Type", wintypes.DWORD),
+                        ("TargetName", wintypes.LPWSTR), ("Comment", wintypes.LPWSTR),
+                        ("LastWritten", wintypes.FILETIME),
+                        ("CredentialBlobSize", wintypes.DWORD),
+                        ("CredentialBlob", ctypes.POINTER(ctypes.c_char)),
+                        ("Persist", wintypes.DWORD), ("AttributeCount", wintypes.DWORD),
+                        ("Attributes", ctypes.c_void_p),
+                        ("TargetAlias", wintypes.LPWSTR), ("UserName", wintypes.LPWSTR)]
+
+                lib = ctypes.WinDLL("advapi32", use_last_error=True)
+                lib.CredWriteW.argtypes = [ctypes.POINTER(CREDENTIAL), wintypes.DWORD]
+                lib.CredWriteW.restype = wintypes.BOOL
+                lib.CredReadW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                          ctypes.POINTER(ctypes.POINTER(CREDENTIAL))]
+                lib.CredReadW.restype = wintypes.BOOL
+                lib.CredDeleteW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD]
+                lib.CredDeleteW.restype = wintypes.BOOL
+                lib.CredFree.argtypes = [ctypes.c_void_p]
+                lib.CredFree.restype = None
+                found = (ctypes, lib, CREDENTIAL)
+            except (OSError, AttributeError, ImportError):
+                found = None
+        _cred_cache["api"] = found
+    return _cred_cache["api"]
+
+
+def _cred_target(key):
+    return "%s: %s" % (CRED_PREFIX, CRED_LABELS[key])
+
+
+def _cred_write(key, username, secret):
+    found = _cred_api()
+    if not found or not secret:
+        return False
+    ctypes, lib, CREDENTIAL = found
+    blob = secret.encode("utf-16-le")
+    buf = ctypes.create_string_buffer(blob, len(blob))
+    cred = CREDENTIAL()
+    cred.Type = 1  # CRED_TYPE_GENERIC
+    cred.TargetName = _cred_target(key)
+    cred.Comment = "Saved by the booktotree records counter"
+    cred.CredentialBlobSize = len(blob)
+    cred.CredentialBlob = ctypes.cast(buf, ctypes.POINTER(ctypes.c_char))
+    cred.Persist = 2  # CRED_PERSIST_LOCAL_MACHINE: this Windows user, this computer
+    cred.UserName = username or ""
+    return bool(lib.CredWriteW(ctypes.byref(cred), 0))
+
+
+def _cred_read(key):
+    found = _cred_api()
+    if not found:
+        return None
+    ctypes, lib, CREDENTIAL = found
+    ptr = ctypes.POINTER(CREDENTIAL)()
+    if not lib.CredReadW(_cred_target(key), 1, 0, ctypes.byref(ptr)):
+        return None
+    try:
+        cred = ptr.contents
+        return ctypes.string_at(cred.CredentialBlob, cred.CredentialBlobSize).decode("utf-16-le")
+    except UnicodeDecodeError:
+        return None
+    finally:
+        lib.CredFree(ptr)
+
+
+def _cred_delete(key):
+    found = _cred_api()
+    if found:
+        found[1].CredDeleteW(_cred_target(key), 1, 0)
+
+
+def password_store():
+    """Where passwords are kept on this computer, for showing to the user."""
+    return "Windows Credential Manager" if _cred_api() else "config.json"
+
+
+def saved_password(key):
+    """The saved "password" or "reviewer_password", or None."""
+    cfg = read_config()
+    old = cfg.get(key)
+    if old:
+        # Left in config.json by an older version: move it across, and take it
+        # out of the file only once it reads back correctly.
+        if _cred_write(key, cfg.get(CRED_USER_KEYS[key]), old) and _cred_read(key) == old:
+            del cfg[key]
+            write_config(cfg)
+        return old
+    return _cred_read(key)
+
+
+def save_password(key, username, value):
+    cfg = read_config()
+    if _cred_write(key, username, value) and _cred_read(key) == value:
+        if key in cfg:
+            del cfg[key]
+            write_config(cfg)
+    else:  # no Credential Manager here: keep it in config.json as before
+        cfg[key] = value
+        write_config(cfg)
+
+
+def forget_password(key):
+    _cred_delete(key)
+    cfg = read_config()
+    if key in cfg:
+        del cfg[key]
+        write_config(cfg)
+
+
+# ------------------------------------------------------ one copy at a time
+def single_instance():
+    """Makes sure only one copy checks the server. Returns a lock (keep hold
+    of it) when this is the only copy running; False when another copy
+    already is, which has now been asked to show its window; None when that
+    could not be worked out, in which case carry on without a lock."""
+    lock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):  # Windows: no sharing the port
+            lock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        lock.bind(("127.0.0.1", INSTANCE_PORT))
+        lock.listen(4)
+        return lock
+    except OSError:
+        lock.close()
+    try:
+        with socket.create_connection(("127.0.0.1", INSTANCE_PORT), timeout=3) as other:
+            other.settimeout(3)
+            other.sendall(b"booktotree show\n")
+            if other.recv(64).startswith(b"booktotree"):
+                return False
+    except OSError:
+        pass
+    return None  # the port is busy with some other program
+
+
+def answer_other_copies(lock, on_show=None):
+    """In the background: tell any later copy that this one is running, and
+    call on_show so the window can come forward."""
+    def serve():
+        while True:
+            try:
+                conn, _addr = lock.accept()
+            except OSError:
+                return
+            try:
+                with conn:
+                    conn.settimeout(3)
+                    if conn.recv(64).startswith(b"booktotree"):
+                        conn.sendall(b"booktotree running\n")
+                        if on_show:
+                            on_show()
+            except OSError:
+                pass
+    threading.Thread(target=serve, daemon=True).start()
+
+
+# ------------------------------------------------------- start at sign-in
+def startup_file():
+    """The file in the Windows Startup folder that opens the window at
+    sign-in, or None on a computer that has no such folder."""
+    appdata = os.environ.get("APPDATA")
+    if os.name != "nt" or not appdata:
+        return None
+    return os.path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs",
+                        "Startup", "booktotree.cmd")
+
+
+def autostart_enabled():
+    path = startup_file()
+    return bool(path and os.path.exists(path))
+
+
+def set_autostart(on):
+    """Add or remove the Startup file. Returns True if it is now as asked."""
+    path = startup_file()
+    if not path:
+        return not on
+    try:
+        if on:
+            with open(path, "w", encoding="utf-8", newline="\r\n") as f:
+                f.write("@echo off\n"
+                        "rem Made by the booktotree records counter (Settings tab, \"Start when I\n"
+                        "rem sign in to Windows\"). Untick that box, or delete this file, to stop it.\n"
+                        "chcp 65001 >nul\n"
+                        "call \"%s\"\n" % os.path.join(HERE, "booktotree_autorun.bat"))
+        elif os.path.exists(path):
+            os.remove(path)
+    except OSError:
+        return False
+    return True
 
 
 # ----------------------------------------------------------------- periods
@@ -198,19 +460,96 @@ def week_of(d):
 SPANS = {"week": (week_of, WEEK_DIR), "period": (period_of, PERIOD_DIR)}
 
 
+def working_days(start, end):
+    """The Monday-Friday dates from start to end (YYYY-MM-DD, both included),
+    leaving out any marked as days off."""
+    off = days_off()
+    day = datetime.strptime(start, "%Y-%m-%d")
+    last = datetime.strptime(end, "%Y-%m-%d")
+    out = []
+    while day <= last:
+        if day.weekday() < 5 and day.strftime("%Y-%m-%d") not in off:
+            out.append(day)
+        day += timedelta(days=1)
+    return out
+
+
 def span_weekdays(span):
-    """How many Monday-Friday days fall in a (start, end) span."""
-    start, end = (datetime.strptime(s, "%Y-%m-%d") for s in span)
-    days = (end - start).days + 1
-    return sum(1 for i in range(days) if (start + timedelta(days=i)).weekday() < 5)
+    """How many working days (Monday-Friday, less days off) fall in a span."""
+    return len(working_days(*span))
+
+
+def span_days_off(span):
+    """How many weekdays in a span are marked as days off."""
+    count = 0
+    for d in days_off():
+        if span[0] <= d <= span[1] and datetime.strptime(d, "%Y-%m-%d").weekday() < 5:
+            count += 1
+    return count
 
 
 def target_minutes(span):
     """Target for a (start, end) span. The weekly target is five working
     days, Monday to Friday (40 hrs = 8 hrs a day), so a span's target is one
-    day's share for each weekday in it. The work itself can be done on any
-    day; weekends just don't add to the target."""
+    day's share for each weekday in it that is not a day off. The work itself
+    can be done on any day; weekends just don't add to the target."""
     return get_setting("target_hours_per_week") * 60 * span_weekdays(span) / 5.0
+
+
+def entries_in(log, span):
+    """The books credited inside a (start, end) span, oldest first."""
+    out = []
+    for e in log.values():
+        d = parse_when(e.get("done_at"))
+        if d and span[0] <= d.strftime("%Y-%m-%d") <= span[1]:
+            out.append(e)
+    out.sort(key=lambda e: e.get("done_at") or "")
+    return out
+
+
+def pace(log, span, now):
+    """For a span that contains today: the time done today and the time
+    needed each day from here to reach the target. Minutes throughout."""
+    rate = get_setting("minutes_per_1000_names")
+    target = target_minutes(span)
+    today = now.strftime("%Y-%m-%d")
+    done = today_done = 0.0
+    for e in entries_in(log, span):
+        m = e.get("individuals", 0) / 1000.0 * rate
+        done += m
+        if parse_when(e.get("done_at")).strftime("%Y-%m-%d") == today:
+            today_done += m
+    left = max(0.0, target - done)
+
+    days = working_days(today, span[1])
+    working = bool(days)
+    if days:
+        today_counts = days[0].strftime("%Y-%m-%d") == today
+        count = len(days)
+    else:  # only a weekend or days off remain: share it over what is left
+        today_counts = True
+        count = (datetime.strptime(span[1], "%Y-%m-%d") - datetime.strptime(today, "%Y-%m-%d")).days + 1
+    # Today's work is already inside "done"; put it back so that today is
+    # measured against a full day's share.
+    per_day = (left + (today_done if today_counts else 0.0)) / count
+    return {"target": target, "done": done, "left": left, "today": today_done,
+            "days": count, "working": working, "per_day": per_day,
+            "today_to_go": max(0.0, per_day - today_done) if today_counts else None}
+
+
+def pace_text(p):
+    hrs = lambda minutes: "%.2f" % (minutes / 60.0)
+    today = "Today: %s hrs done" % hrs(p["today"])
+    if p["target"] <= 0:
+        return today + "  |  no target, every working day is a day off"
+    if p["left"] <= 0:
+        return today + "  |  target reached"
+    days = "%d %s%s left" % (p["days"], "working day" if p["working"] else "day",
+                             "" if p["days"] == 1 else "s")
+    if p["today_to_go"] is None:
+        return "%s  |  %s hrs a day needed over the %s" % (today, hrs(p["per_day"]), days)
+    return "%s, %s to go  |  %s hrs a day needed over the %s (today included)" % (
+        today, hrs(p["today_to_go"]), hrs(p["per_day"]), days)
 
 
 def fmt_time(minutes):
@@ -255,6 +594,7 @@ def write_period_files(log, now):
                 w.writerow(["", "Individuals", names])
                 w.writerow(["", "Minutes done", round(done_min, 1)])
                 w.writerow(["", "Hours done", round(done_min / 60.0, 2)])
+                w.writerow(["", "Working days", span_weekdays(span)])
                 w.writerow(["", "Target hours", round(target_min / 60.0, 2)])
                 w.writerow(["", "Minutes left", round(left_min, 1)])
                 w.writerow(["", "Hours left", round(left_min / 60.0, 2)])
@@ -267,6 +607,7 @@ def write_period_files(log, now):
                     "  Time done:    %s" % fmt_time(done_min),
                     "  Target:       %s" % fmt_time(target_min),
                     "  Time left:    %s  = about %d more individuals" % (fmt_time(left_min), names_left),
+                    "  Pace:         %s" % pace_text(pace(log, span, now)),
                 ]
 
     for e in log.values():
@@ -335,8 +676,15 @@ def is_holding(book, uid):
     return is_current(book, uid) or returned.get("toReviewerId") == uid
 
 
+def book_size(book):
+    """Individuals in a book as the book list reports it (0 if it doesn't)."""
+    n = book.get("people")
+    return len(n) if isinstance(n, list) else (int(n) if isinstance(n, (int, float)) else 0)
+
+
 def free_books(books, user, role):
-    """Books nobody holds that this account may take, biggest first.
+    """Books nobody holds that this account may take and that fit the size
+    limits, biggest first.
 
     Lead: volumes a reviewer has finished that are awaiting a lead (and that
     I did not review myself). Reviewer: volumes nobody has started.
@@ -358,32 +706,41 @@ def free_books(books, user, role):
         elif b.get("review") != "not_started":
             continue
         out.append(b)
-    def size(b):
-        n = b.get("people")
-        return len(n) if isinstance(n, list) else (n if isinstance(n, (int, float)) else 0)
+
+    # Keep to the size limits from the settings (0 = no limit).
+    smallest = get_setting("min_book_individuals")
+    largest = get_setting("max_book_individuals")
+    if smallest:
+        out = [b for b in out if book_size(b) >= smallest]
+    if largest:
+        out = [b for b in out if book_size(b) <= largest]
 
     # Most individuals first; ties go to the one that has waited longest.
-    out.sort(key=lambda b: (-size(b), b.get("reviewerAt") or "9999", str(b.get("title"))))
+    out.sort(key=lambda b: (-book_size(b), b.get("reviewerAt") or "9999", str(b.get("title"))))
     return out
 
 
 def grab_free_book(books, user, token, role):
-    """Claim one free book. Returns True if a book was taken."""
+    """Claim one free book. Returns what was taken ({"title", "individuals",
+    "role"}), or None."""
     candidates = free_books(books, user, role)
     if not candidates:
-        print("Not holding a book, and no free book is available as %s right now." % role)
-        return False
+        limited = get_setting("min_book_individuals") or get_setting("max_book_individuals")
+        print("Not holding a book, and no free book%s is available as %s right now."
+              % (" within your size limits" if limited else "", role))
+        return None
     for b in candidates[:3]:  # someone may take one a moment before us
         try:
             api("/api/books/%s/claim" % b["id"], token, body={}, role=role)
         except RuntimeError as e:
             print("  could not take %r: %s" % (b.get("title"), e))
             continue
-        print("Grabbed a free book for you as %s: %s (%s individuals)"
-              % (role, b.get("title") or b["id"], b.get("people", "?")))
-        return True
+        taken = {"title": b.get("title") or str(b["id"]), "individuals": book_size(b), "role": role}
+        print("Grabbed a free book for you as %s: %s (%d individuals)"
+              % (role, taken["title"], taken["individuals"]))
+        return taken
     print("Not holding a book, and the free %s books could not be taken." % role)
-    return False
+    return None
 
 
 def is_mine(book, uid):
@@ -434,34 +791,34 @@ def fetch_books(token, role):
 
 def grab_as_reviewer():
     """Sign in as reviewer just long enough to take a free reviewer book, then
-    sign out again. Returns True if a book was taken. Nothing is tracked from
+    sign out again. Returns what was taken, or None. Nothing is tracked from
     this sign-in: a book taken here shows up under the lead sign-in."""
     details = reviewer_sign_in()
     if not details:
-        return False
+        return None
     if details in _reviewer_rejected:
         print("Reviewer sign-in was rejected earlier; not trying it again until it is changed.")
-        return False
+        return None
     try:
         token, user = sign_in(details[0], details[1], "reviewer")
     except SignInRejected as e:
         _reviewer_rejected.add(details)  # don't keep hammering with a wrong password
         print("Reviewer sign-in was rejected, so no reviewer book was taken. "
               "Set the reviewer sign-in again in Settings. (%s)" % e)
-        return False
+        return None
     except (RuntimeError, KeyError) as e:
         print("Note: could not sign in as reviewer this time (%s)" % e)
-        return False
+        return None
     print("Signed in as %s (reviewer) to look for a book" % (user.get("name") or details[0]))
     try:
         books = fetch_books(token, "reviewer")
         if any(is_holding(b, user.get("id")) for b in books):
             print("Already holding a book as reviewer; not taking another.")
-            return False
+            return None
         return grab_free_book(books, user, token, "reviewer")
     except RuntimeError as e:
         print("Note: could not look for a reviewer book this time (%s)" % e)
-        return False
+        return None
     finally:
         try:
             api("/api/auth/logout", token, body={}, role="reviewer")
@@ -470,6 +827,7 @@ def grab_as_reviewer():
 
 
 def run_once(username, password, role):
+    """One check. Returns {"grabbed": the book taken for you, or None}."""
     token, user = sign_in(username, password, role)
     uid = user["id"]
     print("Signed in as %s (%s)" % (user.get("name") or username, role))
@@ -478,6 +836,7 @@ def run_once(username, password, role):
 
     # Not holding anything: take a lead book, and only if none can be taken,
     # sign in as reviewer for a moment and take a reviewer book instead.
+    grabbed = None
     if auto_claim_enabled() and not any(is_holding(b, uid) for b in books):
         grabbed = grab_free_book(books, user, token, role)
         if not grabbed and role == "lead":
@@ -548,8 +907,7 @@ def run_once(username, password, role):
 
     total = sum(e.get("individuals", 0) for e in log.values())
 
-    with open(LOG_JSON, "w", encoding="utf-8") as f:
-        json.dump({"updated": now, "total_individuals": total, "books": log}, f, indent=2)
+    write_json(LOG_JSON, {"updated": now, "total_individuals": total, "books": log})
 
     rows = sorted(log.values(), key=lambda e: (not e.get("currently_working_on"), e.get("title", "").lower()))
     with open(LOG_CSV, "w", newline="", encoding="utf-8-sig") as f:
@@ -578,6 +936,7 @@ def run_once(username, password, role):
         api("/api/auth/logout", token, body={}, role=role)
     except RuntimeError:
         pass
+    return {"grabbed": grabbed}
 
 
 def main():
@@ -588,11 +947,19 @@ def main():
             pass
 
     once = "--once" in sys.argv
+    if not once:  # two copies on a timer would both check, and both grab books
+        lock = single_instance()
+        if lock is False:
+            print("booktotree is already running (its window, or another console). "
+                  "Not starting a second copy.")
+            sys.exit(0)
+        if lock:
+            answer_other_copies(lock)
     try:
         username, password, role = load_config()
     except EOFError:
         print("No saved sign-in details. Run 'python booktotree_counter.py --once' "
-              "in a terminal first and answer y to save them.")
+              "in a terminal first and answer y to save them, or use the window.")
         sys.exit(1)
 
     while True:

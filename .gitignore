@@ -8,6 +8,8 @@ period_summary.txt
 periods/
 weeks/
 autorun_log.txt
+activity_log.txt
+*.tmp
 
 # Python
 __pycache__/
