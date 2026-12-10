@@ -9,8 +9,15 @@ the timer for as long as it is running: closing the window leaves it running
 as an icon by the clock (right-click the icon to quit).
 
 A small panel that stays on top of other windows shows today's and this
-week's progress at a glance. Drag it anywhere; double-click it to open the
+week's progress at a glance, with how long the hold on your book has left and
+your place on the leaderboard. Drag it anywhere; double-click it to open the
 window; right-click it for a menu.
+
+The "On the site" tab shows the book you hold and when its hold ends, the
+books free to take, your place on the leaderboard and the follow-ups raised
+on your work. With live updates on, the window follows the site's own live
+feed and checks at once when a book you could take comes free or you finish
+the one you hold, instead of waiting for the timer.
 
 Run:  python booktotree_gui.py      (or double-click booktotree_autorun.bat)
 Needs booktotree_counter.py in the same folder. The icon by the clock and the
@@ -64,6 +71,9 @@ W_GREEN = "#0aac23"
 W_BLUE = "#338ced"
 W_TRACK = "#1f3a23"
 
+FEED_GAP = 20            # seconds to leave between checks set off by the live feed
+FEED_LIMIT = (10, 1800)  # at most this many of them in this many seconds
+
 read_cfg = core.read_config
 write_cfg = core.write_config
 
@@ -116,6 +126,12 @@ def span_label(span):
 def fmt_hours(hours):
     """40 -> '40', 85.714 -> '85.71'."""
     return ("%.2f" % hours).rstrip("0").rstrip(".")
+
+
+def fmt_spent(seconds):
+    """Time the site clocked: '6 min', '1.58 hrs'."""
+    minutes = seconds / 60.0
+    return "%.2f hrs" % (minutes / 60) if minutes >= 60 else "%d min" % round(minutes)
 
 
 def day_label(day):
@@ -187,10 +203,11 @@ class QueueWriter:
 
 class Glance(tk.Toplevel):
     """The small panel that stays on top of other windows: today's and this
-    week's progress. Drag to move, double-click to open the main window,
-    right-click for a menu."""
+    week's progress, the hold on the book in hand and the leaderboard place.
+    Drag to move, double-click to open the main window, right-click for a
+    menu."""
 
-    WIDTH, HEIGHT = 240, 92
+    WIDTH, HEIGHT = 240, 180
     PAD = 14
 
     def __init__(self, app):
@@ -208,6 +225,15 @@ class Glance(tk.Toplevel):
             value = c.create_text(self.WIDTH - self.PAD, y, anchor="e", fill=W_INK,
                                   font=("Segoe UI Semibold", 10))
             self.rows[key] = (value, y + 17)
+        c.create_line(self.PAD, 86, self.WIDTH - self.PAD, 86, fill=W_LINE)
+        self.lines = {}
+        for i, (key, name) in enumerate((("book", "Book"), ("rank", "Place"),
+                                         ("site_week", "Site timer, week"),
+                                         ("site_period", "Site timer, period"))):
+            y = 103 + i * 21
+            c.create_text(self.PAD, y, anchor="w", text=name, fill=W_INK2, font=("Segoe UI", 9))
+            self.lines[key] = c.create_text(self.WIDTH - self.PAD, y, anchor="e", fill=W_INK,
+                                            font=("Segoe UI", 9))
         c.bind("<ButtonPress-1>", self._grab)
         c.bind("<B1-Motion>", self._drag)
         c.bind("<ButtonRelease-1>", self._drop)
@@ -269,6 +295,18 @@ class Glance(tk.Toplevel):
             self.canvas.itemconfigure(value, text=text)
             draw_meter(self.canvas, self.PAD, self.WIDTH - self.PAD, y, 6, meter_parts(done, target),
                        W_TRACK, W_GREEN, W_BLUE, tag="meter_" + key)
+        c = self.canvas
+        c.itemconfigure(self.lines["book"], text=glance.get("book_text") or "-")
+        c.itemconfigure(self.lines["rank"], text=glance.get("rank_text") or "-")
+        for key in ("site_week", "site_period"):   # what the site's own timer recorded
+            c.itemconfigure(self.lines[key], text=glance.get(key) or "-")
+        # A hold that is close to ending, or has ended, gets a dot beside the words.
+        c.delete("hold_dot")
+        colour = {"soon": STATUS["busy"], "expired": STATUS["bad"]}.get(glance.get("book_state"))
+        box = c.bbox(self.lines["book"])
+        if colour and box:
+            y = (box[1] + box[3]) / 2.0
+            c.create_oval(box[0] - 14, y - 4, box[0] - 6, y + 4, fill=colour, outline="", tags="hold_dot")
 
 
 class App(tk.Tk):
@@ -276,7 +314,7 @@ class App(tk.Tk):
         super().__init__()
         self.title(APP_NAME)
         self.geometry("960x680")
-        self.minsize(920, 640)
+        self.minsize(920, 670)
         self.configure(bg=PAGE)
 
         self.q = queue.Queue()
@@ -290,6 +328,16 @@ class App(tk.Tk):
         self.boxes = {}               # "week" / "period" -> its selector
         self.log = {}
         self.glance = {"today": 0.0, "today_target": 0.0, "week": 0.0, "week_target": 0.0}
+        self.site = {}                # what the last check saved about the site
+        self.site_shown_at = 0.0
+        self.creds = None             # the sign-in the last check used, for the live feed
+        self.live_on = core.flag("live_updates")
+        self.feed_up = False          # the live feed is connected
+        self.feed_pending = False
+        self.feed_checks = []         # when the live feed last set off a check
+        self.feed_lookups = []        # (book, when) the live feed last looked a book up
+        self.grab_open = False        # a free book would be taken at the next check
+        self.last_check_done = 0.0
         self.shown_day = ""           # the date the figures were last worked out for
         self.tray = None              # the icon by the clock, when available
         self.tray_hint_shown = False
@@ -315,6 +363,7 @@ class App(tk.Tk):
         self.after(200, self._poll)
         self.after(1000, self._tick)
         self.after(400, self.check_now)
+        threading.Thread(target=self._listen, daemon=True).start()
 
     # ------------------------------------------------------------- layout
     def _style(self):
@@ -332,6 +381,7 @@ class App(tk.Tk):
         st.configure("Hero.TLabel", background=SURFACE, font=("Segoe UI Semibold", 22))
         st.configure("HeroOf.TLabel", background=SURFACE, foreground=INK2, font=("Segoe UI", 11))
         st.configure("Stat.TLabel", background=SURFACE, font=("Segoe UI Semibold", 15))
+        st.configure("Body.TLabel", background=SURFACE)
 
         # Tabs: flat, the selected one white with dark text
         st.configure("TNotebook", background=PAGE, bordercolor=LINE, lightcolor=PAGE, darkcolor=PAGE,
@@ -397,15 +447,18 @@ class App(tk.Tk):
         nb.pack(fill="both", expand=True, padx=18, pady=(6, 16))
         self.nb = nb
         self.tab_period = ttk.Frame(nb, padding=16)
+        self.tab_site = ttk.Frame(nb, padding=16)
         self.tab_all = ttk.Frame(nb, padding=16)
         self.tab_settings = ttk.Frame(nb, padding=(20, 16))
         self.tab_log = ttk.Frame(nb, padding=16)
         nb.add(self.tab_period, text="Progress")
+        nb.add(self.tab_site, text="On the site")
         nb.add(self.tab_all, text="All books")
         nb.add(self.tab_settings, text="Settings")
         nb.add(self.tab_log, text="Activity")
 
         self._build_period()
+        self._build_site()
         self._build_all()
         self._build_settings()
         self._build_log()
@@ -428,12 +481,14 @@ class App(tk.Tk):
         value.pack(side="left")
         of = ttk.Label(line, style="HeroOf.TLabel")
         of.pack(side="left", padx=(6, 0), pady=(9, 0))
-        meter = tk.Canvas(inner, height=10, bg=SURFACE, highlightthickness=0)
+        meter = tk.Canvas(inner, width=10, height=10, bg=SURFACE, highlightthickness=0)
         meter.pack(fill="x")
         note = ttk.Label(inner, style="Caption.TLabel")
         note.pack(anchor="w", pady=(7, 0))
+        spent = ttk.Label(inner, style="Caption.TLabel")   # time the site itself clocked
+        spent.pack(anchor="w")
         panel = {"caption": caption, "value": value, "of": of, "meter": meter, "note": note,
-                 "parts": (0.0, 0.0)}
+                 "spent": spent, "parts": (0.0, 0.0)}
         meter.bind("<Configure>", lambda e: self._draw_panel(panel))
         return panel
 
@@ -478,18 +533,59 @@ class App(tk.Tk):
 
         cards = ttk.Frame(t)
         cards.pack(fill="x", pady=(0, 12))
-        for c in range(4):
+        for c in range(5):
             cards.columnconfigure(c, weight=1, uniform="c")
         self.c_left = self._card(cards, "Time left", 0)
         self.c_pace = self._card(cards, "Needed a day", 1)
         self.c_names = self._card(cards, "Individuals done", 2)
         self.c_books = self._card(cards, "Books done", 3)
+        self.c_site = self._card(cards, "Recorded by the site", 4)
+        for card in (self.c_left, self.c_pace, self.c_names, self.c_books, self.c_site):
+            card[1].configure(wraplength=128, justify="left")   # five across: small print may take two lines
+        self.p_span["spent"].pack_forget()   # the week's or period's site time has a tile of its own
 
         self.period_tree = self._tree(t, [
-            ("title", "Book", 330, "w"), ("names", "Individuals", 90, "e"),
-            ("date", "Date done", 100, "center"), ("min", "Minutes", 80, "e"),
-            ("hrs", "Hours", 70, "e"), ("state", "", 110, "center")])
+            ("title", "Book", 230, "w"), ("names", "Individuals", 85, "e"),
+            ("date", "Date done", 90, "center"), ("min", "Minutes", 70, "e"),
+            ("hrs", "Hours", 60, "e"), ("stage", "Stage", 120, "center"),
+            ("site", "On the site", 80, "e"), ("state", "", 85, "center")])
         self.period_tree.tag_configure("progress", foreground=INK2)
+
+    def _build_site(self):
+        """What the site says right now: the book in hand, books free to take,
+        the leaderboard, follow-ups on my work."""
+        t = self.tab_site
+        holds = ttk.Frame(t)
+        holds.pack(fill="x")
+        holds.columnconfigure(0, weight=1)
+        inner = self._tile(holds, 0, pad=16)
+        ttk.Label(inner, text="Holding now", style="Caption.TLabel").pack(anchor="w")
+        self.hold_rows = tk.Frame(inner, bg=SURFACE)
+        self.hold_rows.pack(fill="x", pady=(2, 0))
+
+        cards = ttk.Frame(t)
+        cards.pack(fill="x", pady=(10, 12))
+        for c in range(4):
+            cards.columnconfigure(c, weight=1, uniform="s")
+        self.c_free = self._card(cards, "Free books", 0)
+        self.c_place = {"today": self._card(cards, "Place today", 1),
+                        "week": self._card(cards, "Place this week", 2),
+                        "all_time": self._card(cards, "Place all-time", 3)}
+        for card in [self.c_free] + list(self.c_place.values()):
+            card[1].configure(wraplength=180, justify="left")
+
+        row = ttk.Frame(t)
+        row.pack(fill="x", pady=(0, 6))
+        self.follow_head = ttk.Label(row, text="Follow-ups on your work", style="Section.TLabel")
+        self.follow_head.pack(side="left")
+        ttk.Label(row, text="Double-click one to read it in full", style="Muted.TLabel").pack(
+            side="left", padx=(12, 0))
+        self.site_note = ttk.Label(row, text="", style="Muted.TLabel")
+        self.site_note.pack(side="right")
+        self.follow_tree = self._tree(t, [
+            ("date", "Date", 85, "center"), ("kind", "Kind", 120, "w"), ("title", "Book", 190, "w"),
+            ("person", "Person", 130, "w"), ("problem", "Problem", 210, "w"), ("by", "Raised by", 80, "w")])
+        self.follow_tree.bind("<Double-Button-1>", self.read_follow_up)
 
     def _build_all(self):
         t = self.tab_all
@@ -502,9 +598,10 @@ class App(tk.Tk):
         self.all_total = ttk.Label(row, text="", style="Muted.TLabel")
         self.all_total.pack(side="left")
         self.all_tree = self._tree(t, [
-            ("title", "Book", 330, "w"), ("names", "Individuals", 90, "e"),
-            ("status", "Status on site", 120, "center"), ("date", "Date done", 100, "center"),
-            ("checked", "Last checked", 130, "center")])
+            ("title", "Book", 230, "w"), ("names", "Individuals", 85, "e"),
+            ("status", "Status on site", 105, "center"), ("stage", "Stage", 120, "center"),
+            ("as", "Reviewed as", 90, "center"), ("date", "Date done", 90, "center"),
+            ("checked", "Last checked", 115, "center")])
 
     def _tree(self, parent, cols):
         frame = ttk.Frame(parent)
@@ -512,7 +609,7 @@ class App(tk.Tk):
         tree = ttk.Treeview(frame, columns=[c[0] for c in cols], show="headings")
         for key, text, width, anchor in cols:
             tree.heading(key, text=text, anchor=anchor)
-            tree.column(key, width=width, anchor=anchor, stretch=(key == "title"))
+            tree.column(key, width=width, anchor=anchor, stretch=(key in ("title", "problem")))
         tree.tag_configure("stripe", background="#fafafa")
         bar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
 
@@ -593,13 +690,27 @@ class App(tk.Tk):
         ttk.Label(right, text="Passwords are kept in %s." % core.password_store(),
                   style="Muted.TLabel", wraplength=300, justify="left").pack(anchor="w", pady=(10, 0))
 
-        ttk.Label(right, text="Days off", style="Section.TLabel").pack(anchor="w", pady=(24, 0))
+        ttk.Label(right, text="Days off", style="Section.TLabel").pack(anchor="w", pady=(16, 0))
         self.days_off_label = ttk.Label(right, text="", wraplength=300, justify="left")
         self.days_off_label.pack(anchor="w", pady=(6, 4))
         ttk.Button(right, text="Days off", command=self.edit_days_off).pack(anchor="w")
 
+        ttk.Label(right, text="Alerts and live updates", style="Section.TLabel").pack(anchor="w", pady=(16, 2))
+        for key, label, usable in (
+                ("notify_hold_expiry", "Warn me when a hold has under %d hours left" % core.HOLD_WARNING_HOURS,
+                 bool(pystray)),
+                ("notify_free_books", "Tell me when a book I could take comes free", bool(pystray)),
+                ("notify_follow_ups", "Tell me about new follow-ups on my work", bool(pystray)),
+                ("live_updates", "Check at once when the site reports a change", True)):
+            var = tk.BooleanVar()
+            box = ttk.Checkbutton(right, variable=var, text=label)
+            box.pack(anchor="w", pady=2)
+            if not usable:
+                box.state(["disabled"])
+            self.flag_vars[key] = var
+
         ttk.Label(t, text="Files are saved in: " + core.HERE, style="Muted.TLabel").grid(
-            row=1, column=0, columnspan=2, sticky="w", pady=(20, 0))
+            row=1, column=0, columnspan=2, sticky="w", pady=(12, 0))
         self.load_settings()
 
     def _build_log(self):
@@ -777,6 +888,7 @@ class App(tk.Tk):
         if self.next_at:
             self.next_at = time.time() + values["check_interval_minutes"] * 60
         core.write_period_files(read_log(), datetime.now())
+        self.live_on = core.flag("live_updates")
         self.refresh()
         self.apply_widget()
         self.status.configure(text="Settings saved")
@@ -994,6 +1106,7 @@ class App(tk.Tk):
             self.last_msg = "Not signed in - open Settings to sign in"
             self._show_status(self.last_msg)
             return
+        self.creds = creds
         self.busy = True
         self.health = "busy"
         self.check_btn.configure(state="disabled")
@@ -1027,6 +1140,15 @@ class App(tk.Tk):
                     self.set_widget(not core.flag("show_widget"))
                 elif kind == "quit":
                     self.destroy()
+                elif kind == "feed_state":   # the live feed connected or dropped
+                    self.feed_up = bool(payload)
+                    self.show_site()
+                elif kind == "feed_hold":    # progress on the book in hand
+                    self.feed_hold(payload)
+                elif kind == "feed_free":    # a book this account could take
+                    self.feed_free(payload)
+                elif kind == "feed":         # something else worth a check
+                    self.feed_check(payload)
                 else:
                     self._finished(kind, payload)
                     if self.restart_wanted and not self.gone:
@@ -1037,8 +1159,130 @@ class App(tk.Tk):
             pass
         self.after(200, self._poll)
 
+    # ----------------------------------------------------------- live feed
+    def _listen(self):
+        """In the background: follow the site's live feed (the one that keeps
+        its own pages up to date) and leave a note in the queue when a book
+        this account could take comes free, or the book in hand changes. It
+        only ever reads; the check that follows does the rest."""
+        wait = 5
+        while not self.gone:
+            time.sleep(wait)
+            creds = self.creds
+            if self.gone:
+                return
+            if not (self.live_on and creds and self.last_check_done) or self.paused:
+                wait = 5
+                continue
+            username, password, role = creds
+            token = None
+            started = time.time()
+            try:
+                token, user = core.sign_in_once(username, password, role)
+                self.q.put(("feed_state", True))
+                for message in core.feed(token):
+                    if self.gone or self.paused or not self.live_on or self.creds != creds:
+                        break
+                    self._feed_message(message, user, role, token)
+            except core.SignInRejected:
+                started = 0.0   # the next check tells the user; don't keep trying meanwhile
+                wait = 450
+            except Exception:
+                pass
+            finally:
+                if token:
+                    core.sign_out(token, role)
+                if not self.gone:
+                    self.q.put(("feed_state", False))
+            # A feed that stayed up reconnects soon; one that keeps failing backs off.
+            wait = 5 if time.time() - started > 120 else min(max(wait, 5) * 2, 900)
+
+    def _feed_message(self, message, user, role, token):
+        """One message from the live feed. Most only name the book that
+        changed; that book is then looked up - but only when it could matter
+        to me (it is the one I hold, or I am free to take a book), and never
+        in a flurry."""
+        book = core.feed_book(message)
+        if not book:
+            book_id = core.feed_book_id(message)
+            if book_id is None:
+                return
+            mine = str(book_id) in {str(h.get("book_id")) for h in self.site.get("holds") or []}
+            if not (mine or self.grab_open):
+                return
+            now = time.time()
+            self.feed_lookups = [(b, t) for b, t in self.feed_lookups if now - t < 60]
+            if len(self.feed_lookups) >= 12 or any(b == book_id and now - t < 10 for b, t in self.feed_lookups):
+                return
+            self.feed_lookups.append((book_id, now))
+            book = core.fetch_book(book_id, token, role)
+        if book:
+            self._feed_book(book, user, role)
+
+    def _feed_book(self, book, user, role):
+        """One book changed on the site: is that of any interest to me?"""
+        site = self.site
+        ids = set(site.get("my_ids") or []) | {user.get("id")}
+        holder = (book.get("lock") or {}).get("heldById")
+        title = book.get("title") or "a book"
+        if str(book.get("id")) in {str(h.get("book_id")) for h in site.get("holds") or []}:
+            if holder in ids:
+                self.q.put(("feed_hold", book))
+            else:
+                self.q.put(("feed", "you are no longer holding %s" % title))
+        elif holder in ids:
+            self.q.put(("feed", "you are now holding %s" % title))
+        elif core.free_books([book], user, role):
+            self.q.put(("feed_free", role))
+        elif role == "lead" and core.free_books([book], user, "reviewer"):
+            self.q.put(("feed_free", "reviewer"))
+
+    def feed_hold(self, book):
+        """The book in hand moved on: show the new progress without a check."""
+        fresh = core.my_holds([book], set(self.site.get("my_ids") or []))
+        if fresh:
+            holds = [fresh[0] if str(h.get("book_id")) == str(fresh[0]["book_id"]) else h
+                     for h in self.site.get("holds") or []]
+            self.site = dict(self.site, holds=holds)
+            self.show_site()
+
+    def feed_free(self, role):
+        """A book came free. Worth a check only if that check would take it."""
+        if not core.auto_claim_enabled():
+            return
+        holds = self.site.get("holds") or []
+        if role == (self.site.get("role") or read_cfg().get("role", "lead")):
+            if any(h.get("role") == role for h in holds):
+                return
+        elif holds or not core.reviewer_sign_in():   # a reviewer book: only when holding nothing
+            return
+        self.feed_check("a %s book is free to take" % role)
+
+    def feed_check(self, why):
+        """Check now because of the live feed - but not in a flurry."""
+        if self.busy or self.paused or self.gone:
+            return
+        now = time.time()
+        wait = FEED_GAP - (now - self.last_check_done)
+        if wait > 0:
+            if not self.feed_pending:
+                self.feed_pending = True
+                self.after(int(wait * 1000) + 200, lambda: self._feed_later(why))
+            return
+        self.feed_checks = [t for t in self.feed_checks if now - t < FEED_LIMIT[1]]
+        if len(self.feed_checks) >= FEED_LIMIT[0]:
+            return   # the timer carries on as usual
+        self.feed_checks.append(now)
+        self._append_log("Live update: %s.\n" % why)
+        self.check_now()
+
+    def _feed_later(self, why):
+        self.feed_pending = False
+        self.feed_check(why)
+
     def _finished(self, kind, payload):
         self.busy = False
+        self.last_check_done = time.time()
         self.check_btn.configure(state="normal")
         self.next_at = time.time() + core.get_interval() * 60
         stamp = datetime.now().strftime("%H:%M")
@@ -1046,11 +1290,15 @@ class App(tk.Tk):
             self.health = "ok"
             self.last_msg = "Last check %s" % stamp
             grabbed = (payload or {}).get("grabbed")
+            notes = []
             if grabbed:
                 self.last_msg += " - grabbed a book"
                 if core.flag("notify_on_grab"):
-                    self.notify("booktotree grabbed a book for you", "%s\n%s individuals, as %s" % (
-                        grabbed["title"], "{:,}".format(grabbed["individuals"]), grabbed["role"]))
+                    notes.append(("booktotree grabbed a book for you", "%s\n%s individuals, as %s" % (
+                        grabbed["title"], "{:,}".format(grabbed["individuals"]), grabbed["role"])))
+            notes += [(a["title"], a["message"]) for a in (payload or {}).get("alerts") or []]
+            for i, (title, message) in enumerate(notes[:3]):   # one after another, not on top of each other
+                self.after(i * 6000, lambda t=title, m=message: self.notify(t, m))
             self.refresh()
         elif kind == "rejected":
             self.paused = True
@@ -1085,6 +1333,8 @@ class App(tk.Tk):
                     self._show_status("%s  |  next check in %d:%02d" % (self.last_msg, left // 60, left % 60))
         if datetime.now().strftime("%Y-%m-%d") != self.shown_day:   # midnight: "today" starts again
             self.refresh()
+        elif time.time() - self.site_shown_at >= 30:   # the time left on a hold runs down
+            self.show_site()
         self.after(1000, self._tick)
 
     # ------------------------------------------------------------ activity
@@ -1149,11 +1399,14 @@ class App(tk.Tk):
         week = core.pace(self.log, core.week_of(now), now)
         self.glance = {"today": week["today"], "week": week["done"], "week_target": week["target"],
                        "today_target": core.target_minutes((self.shown_day, self.shown_day))}
+        for key, span in (("site_week", core.week_of(now)), ("site_period", core.period_of(now))):
+            seconds = core.site_seconds(self.log, *span)
+            self.glance[key] = fmt_spent(seconds) if seconds else "-"
+        self.site = core.read_status()
         self.show_today(now)
         self.show_period()
         self.show_all()
-        if self.widget:
-            self.widget.show(self.glance)
+        self.show_site()
         self._update_tray()
 
     def _update_tray(self):
@@ -1161,8 +1414,11 @@ class App(tk.Tk):
         if self.tray:
             try:
                 g = self.glance
-                self.tray.title = "booktotree - today %s hrs, this week %s of %s hrs" % (
+                title = "booktotree - today %s hrs, this week %s of %s hrs" % (
                     fmt_hours(g["today"] / 60), fmt_hours(g["week"] / 60), fmt_hours(g["week_target"] / 60))
+                if g.get("book_state") in ("soon", "expired"):
+                    title += " - hold: " + g.get("book_text", "")
+                self.tray.title = title[:120]   # Windows cuts a longer one short
             except Exception:
                 pass
 
@@ -1187,6 +1443,8 @@ class App(tk.Tk):
             weekend = now.weekday() >= 5
             note = "No target today: %s" % ("weekend" if weekend else "day off")
         p["note"].configure(text=note)
+        spent = core.site_seconds(self.log, self.shown_day, self.shown_day)
+        p["spent"].configure(text="%s on the site, by its own timer" % fmt_spent(spent) if spent else "")
         p["parts"] = meter_parts(done, target)
         self._draw_panel(p)
 
@@ -1223,6 +1481,15 @@ class App(tk.Tk):
             if over:
                 text += "  -  %s hrs over (blue)" % fmt_hours(over / 60)
         p["note"].configure(text=text)
+        # What the site's own timer recorded in this week or pay period. It
+        # only runs while a book's tab is in front, and nothing is credited from it.
+        spent = core.site_seconds(self.log, period[0], period[1])
+        self.c_site[0].configure(text=fmt_spent(spent) if spent else "-")
+        if spent:
+            note = "%.0f%% of the time credited" % (spent / 60.0 / done * 100) if done > 0 else "the site's own timer"
+        else:
+            note = "nothing timed yet" if period[1] >= self.shown_day else "no timings kept for this one"
+        self.c_site[1].configure(text=note)
         p["parts"] = meter_parts(done, target)
         self._draw_panel(p)
         self.progress_label = p["note"]
@@ -1241,7 +1508,8 @@ class App(tk.Tk):
         self.c_names[0].configure(text="{:,}".format(names))
         self.c_names[1].configure(text=names_note)
         self.c_books[0].configure(text=str(len(entries)))
-        self.c_books[1].configure(text="%.2f hrs a book on average" % (done / 60 / len(entries)) if entries else "none yet")
+        self.c_books[1].configure(text=(core.stage_counts(entries) or "%.2f hrs a book on average"
+                                        % (done / 60 / len(entries))) if entries else "none yet")
         if not current:
             self.c_pace[0].configure(text="-")
             self.c_pace[1].configure(text="this one has ended" if period[1] < self.shown_day else "not started yet")
@@ -1261,14 +1529,15 @@ class App(tk.Tk):
             m = e.get("individuals", 0) / 1000.0 * rate
             tree.insert("", "end", tags=("stripe",) if i % 2 else (), values=(
                 e.get("title"), "{:,}".format(e.get("individuals", 0)),
-                (e.get("done_at") or "")[:10], "%.1f" % m, "%.2f" % (m / 60), "done"))
+                (e.get("done_at") or "")[:10], "%.1f" % m, "%.2f" % (m / 60), core.entry_stages(e),
+                fmt_spent(core.entry_seconds(e)) if core.entry_seconds(e) else "", "done"))
         if current:
             for e in self.log.values():
                 if e.get("currently_working_on") and not e.get("done_at"):
                     m = e.get("individuals", 0) / 1000.0 * rate
                     tree.insert("", "end", tags=("progress",), values=(
                         e.get("title"), "{:,}".format(e.get("individuals", 0)), "",
-                        "%.1f" % m, "%.2f" % (m / 60), "in progress"))
+                        "%.1f" % m, "%.2f" % (m / 60), "", "", "in progress"))
 
     def show_all(self):
         tree = self.all_tree
@@ -1280,6 +1549,7 @@ class App(tk.Tk):
             status = "working on it" if e.get("currently_working_on") else (e.get("status") or "")
             tree.insert("", "end", tags=("stripe",) if i % 2 else (), values=(
                 e.get("title"), "{:,}".format(e.get("individuals", 0)), status,
+                core.entry_stages(e), core.entry_tiers(e),
                 (e.get("done_at") or "")[:10], e.get("last_checked", "")))
         total = sum(e.get("individuals", 0) for e in shown)
         if wanted:
@@ -1287,6 +1557,160 @@ class App(tk.Tk):
         else:
             text = "{} books, {:,} individuals in total".format(len(rows), total)
         self.all_total.configure(text=text)
+
+    # --------------------------------------------------------- on the site
+    def _hold_state(self, hold, now):
+        """(dot colour key, the full sentence, the few words for the panel)."""
+        left = core.hold_seconds_left(hold, now)
+        if left is None:
+            return "idle", "The site did not say when this hold ends", "held"
+        ends = core.parse_when(hold.get("expires_at"))
+        when = "%s %d %s, %s" % (ends.strftime("%a"), ends.day, ends.strftime("%b"), ends.strftime("%H:%M"))
+        if left <= 0:
+            return "bad", "The hold expired on %s: someone else can take the book now" % when, "hold expired"
+        text = "Hold ends in %s  (%s)" % (core.fmt_left(left), when)
+        if left <= core.HOLD_WARNING_HOURS * 3600:
+            return "busy", "%s  -  under %d hours left" % (text, core.HOLD_WARNING_HOURS), core.fmt_left(left) + " left"
+        return "ok", text, core.fmt_left(left) + " left"
+
+    def _site_glance(self):
+        """The two lines the floating panel shows about the site."""
+        site, now = self.site, datetime.now()
+        holds = site.get("holds") or []
+        state = "none"
+        if not site:
+            book = "-"
+        elif holds:
+            def left(h):
+                seconds = core.hold_seconds_left(h, now)
+                return float("inf") if seconds is None else seconds
+            key, _full, short = self._hold_state(min(holds, key=left), now)
+            state = {"busy": "soon", "bad": "expired"}.get(key, "ok")
+            book = short if len(holds) == 1 else "%d held  ·  %s" % (len(holds), short)
+        else:
+            free = sum((f or {}).get("count") or 0 for f in (site.get("free") or {}).values())
+            book = "none held  ·  %s free" % (free or "none")
+        rank = site.get("rank") or {}
+        places = ["%s %s" % (core.ordinal(rank[key]["place"]), label)
+                  for key, label in (("today", "today"), ("week", "this week"))
+                  if (rank.get(key) or {}).get("place")]
+        return {"book_text": book, "book_state": state, "rank_text": "  ·  ".join(places) or "-"}
+
+    def show_site(self):
+        """The 'On the site' tab, and the same facts on the floating panel."""
+        self.site_shown_at = time.time()
+        site, now = self.site, datetime.now()
+        rate = core.get_setting("minutes_per_1000_names")
+
+        # The book, or books, in hand.
+        for child in self.hold_rows.winfo_children():
+            child.destroy()
+        holds = site.get("holds") or []
+        main_role = site.get("role") or read_cfg().get("role", "lead")
+        self.grab_open = bool(site) and core.auto_claim_enabled() and not any(
+            h.get("role") == main_role for h in holds)
+        if not holds:
+            if not site:
+                title, small = "-", "This fills in at the first check."
+            else:
+                title = "You are not holding a book"
+                small = ("The next check grabs the biggest free book for you." if core.auto_claim_enabled()
+                         else "Grabbing a book automatically is switched off.")
+            ttk.Label(self.hold_rows, text=title, style="Stat.TLabel").pack(anchor="w")
+            ttk.Label(self.hold_rows, text=small, style="Caption.TLabel").pack(anchor="w")
+        for i, h in enumerate(holds):
+            ttk.Label(self.hold_rows, text=h.get("title"), style="Stat.TLabel", wraplength=840,
+                      justify="left").pack(anchor="w", pady=(10 if i else 0, 0))
+            names = h.get("individuals") or 0
+            facts = ["{:,} individuals".format(names),
+                     "worth %s hrs" % fmt_hours(names / 1000.0 * rate / 60),
+                     "%s stage" % h["stage"] if h.get("stage") else "",
+                     "held as %s" % h["role"] if h.get("role") else "",
+                     core.hold_progress(h)]
+            ttk.Label(self.hold_rows, text="  ·  ".join(f for f in facts if f),
+                      style="Caption.TLabel").pack(anchor="w")
+            key, text, _short = self._hold_state(h, now)
+            line = tk.Frame(self.hold_rows, bg=SURFACE)
+            line.pack(anchor="w", pady=(5, 0))
+            dot = tk.Canvas(line, width=10, height=10, bg=SURFACE, highlightthickness=0)
+            dot.create_oval(1, 1, 9, 9, fill=STATUS[key], outline="")
+            dot.pack(side="left", padx=(0, 7))
+            ttk.Label(line, text=text, style="Body.TLabel").pack(side="left")
+
+        # Books free to take: this sign-in's, with the reviewer's underneath.
+        free = site.get("free") or {}
+        role = site.get("role") or read_cfg().get("role", "lead")
+        mine = free.get(role)
+        self.c_free[2].configure(text="Free %s books" % role)
+        if mine is None:
+            self.c_free[0].configure(text="-")
+            self.c_free[1].configure(text="")
+        else:
+            notes = []
+            if mine.get("count"):
+                notes.append("largest {:,} individuals".format(mine.get("largest") or 0))
+            other = free.get("reviewer") if role != "reviewer" else None
+            if other is not None:
+                count = other.get("count") or 0
+                notes.append("%d reviewer book%s free%s" % (
+                    count, "" if count == 1 else "s",
+                    ", largest {:,}".format(other.get("largest") or 0) if count else ""))
+            self.c_free[0].configure(text=str(mine.get("count") or 0))
+            self.c_free[1].configure(text="; ".join(notes))
+
+        # Leaderboard: a book counts once for each stage it is reviewed at.
+        rank = site.get("rank") or {}
+        for key, card in self.c_place.items():
+            r = rank.get(key)
+            if not r:
+                card[0].configure(text="-")
+                card[1].configure(text="")
+                continue
+            count = r.get("count") or 0
+            notes = ["%d review%s" % (count, "" if count == 1 else "s")]
+            if key == "all_time" and r.get("active_days"):
+                notes.append("%d active days" % r["active_days"])
+            elif r.get("team") is not None:
+                notes.append("team %d" % r["team"])
+            card[0].configure(text=core.rank_text(rank, key) or "-")
+            card[1].configure(text="  ·  ".join(notes))
+
+        # Follow-ups raised on my work, newest first.
+        tree = self.follow_tree
+        tree.delete(*tree.get_children())
+        follow_ups = [f for f in site.get("follow_ups") or [] if isinstance(f, dict)]
+        for i, f in enumerate(follow_ups):
+            when = core.parse_when(f.get("at"))
+            tree.insert("", "end", iid=str(i), tags=("stripe",) if i % 2 else (), values=(
+                when.strftime("%Y-%m-%d") if when else "", core.follow_up_kind(f.get("kind")).capitalize(),
+                f.get("book"), f.get("person"), f.get("problem"), f.get("by")))
+        self.follow_head.configure(text="Follow-ups on your work  ·  %d" % len(follow_ups))
+
+        live = "connected" if self.feed_up else ("waiting to connect" if self.live_on else "switched off")
+        seen = ("As of the check at %s.  " % site["updated"][-5:]) if site.get("updated") else ""
+        self.site_note.configure(text="%sLive updates: %s" % (seen, live))
+
+        self.glance.update(self._site_glance())
+        if self.widget:
+            self.widget.show(self.glance)
+
+    def read_follow_up(self, _event=None):
+        """Show the chosen follow-up in full."""
+        chosen = self.follow_tree.selection()
+        follow_ups = [f for f in self.site.get("follow_ups") or [] if isinstance(f, dict)]
+        if not chosen or int(chosen[0]) >= len(follow_ups):
+            return
+        f = follow_ups[int(chosen[0])]
+        when = core.parse_when(f.get("at"))
+        lines = ["%s, raised by %s%s" % (core.follow_up_kind(f.get("kind")).capitalize(), f.get("by") or "a lead",
+                                         when.strftime(" on %d %b %Y") if when else ""),
+                 "", "Book: %s" % (f.get("book") or "-")]
+        if f.get("person"):
+            lines.append("Person: %s" % f["person"])
+        lines += ["", "Problem: %s" % (f.get("problem") or "(no description)")]
+        if f.get("note"):
+            lines += ["", "Note: %s" % f["note"]]
+        messagebox.showinfo("Follow-up", "\n".join(lines), parent=self)
 
 
 def main():

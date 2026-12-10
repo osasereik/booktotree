@@ -9,6 +9,9 @@ periods/
 weeks/
 autorun_log.txt
 activity_log.txt
+site_status.json
+backups/
+*.damaged
 *.tmp
 
 # Python

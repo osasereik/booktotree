@@ -19,15 +19,34 @@ stops checking when it is closed.
 
 - A small dark panel stays on top of other windows and shows today's hours
   against the day's 8 and this week's against the week's 40. Green is progress
-  towards the target, blue is anything past it. Drag it anywhere (the spot is
-  remembered), double-click it to open the window, right-click it for a menu.
-  Switch it off on the Settings tab or from the icon's menu.
+  towards the target, blue is anything past it. Under those it shows how long
+  the hold on the book in hand has left (an amber dot under 4 hours, a red one
+  once it has expired), your place on the leaderboard today and this week, and
+  the time the site's own timer has recorded for you this week and this pay
+  period.
+  Drag it anywhere (the spot is remembered), double-click it to open the
+  window, right-click it for a menu. Switch it off on the Settings tab or from
+  the icon's menu.
+- The "On the site" tab shows what the site said at the last check: the book
+  you hold (under either sign-in), how far through it you are and when its
+  hold ends (a hold lasts 24 hours from opening the book); how many books are
+  free to take; your place on the leaderboard today, this week and all-time;
+  and the follow-ups leads have raised on your work (double-click one to read
+  it in full).
+- With live updates on, the window follows the site's own live feed - the one
+  that keeps its pages up to date - and checks at once when a book you could
+  take comes free, or when you finish or put back the one you hold, instead of
+  waiting for the timer. It only reads the feed; at most ten checks in half
+  an hour are set off this way.
 - Closing the window leaves it running as a green "bt" icon by the clock.
   Click the icon to open the window; right-click it to check now, to show or
   hide the panel, or to quit. Hover over it for today's and this week's hours.
 - Only one copy runs at a time. Starting it again brings up the window of the
   copy that is already running.
-- A Windows notification appears when a book is grabbed for you.
+- A Windows notification appears when a book is grabbed for you, when a hold
+  has under 4 hours left, when a book you could take comes free while you are
+  holding one, and when a new follow-up is raised on your work. Each can be
+  switched off on the Settings tab.
 - In Task Manager it shows as **Python** (Details tab: `pythonw.exe`), with
   the window name "booktotree records counter".
 - To have it open each time you sign in to Windows, tick "Start when I sign in
@@ -67,10 +86,45 @@ version is moved there the first time it is needed.
   true)
 - `show_widget` - show the floating panel (default true); `widget_pos` is
   where it was last dragged to
+- `notify_hold_expiry` - notify when a hold has under 4 hours left (default
+  true)
+- `notify_free_books` - notify when a book you could take comes free and was
+  not grabbed for you: you are holding one, or `auto_claim` is off (default
+  true)
+- `notify_follow_ups` - notify when a new follow-up is raised on your work
+  (default true)
+- `live_updates` - follow the site's live feed and check at once when it
+  matters (default true)
+
+## What the figures mean
+
+- **Credited time** is the app's own sum: individuals in each book, at
+  `minutes_per_1000_names`. A book is credited once, on the date of your first
+  review of it. The site's official review-hours page is for admins only, so
+  the app cannot read it to compare.
+- **Stage** and **Reviewed as** come from your review history: extraction,
+  merge or tree, and lead or reviewer. A book reviewed at two stages lists
+  both (and is still credited once).
+- **On the site** is the site's own timer for each review. It only runs while
+  the book's tab is in front, so it is a rough figure and usually well under
+  the credited time. It is shown for interest; nothing is credited from it.
+  The Progress tab has a tile, "Recorded by the site", with the total for the
+  chosen week or pay period, and each book's own figure is in the list under
+  it. The site only gives back the latest 500 reviews, so weeks from before
+  the app started keeping these have none.
+- **Place** is your position on the site's leaderboard, which counts reviews:
+  a book counts once for each stage it is reviewed at.
 
 ## Output
 
 `records_log.csv`, `period_summary.txt`, one file per week in `weeks/` and one
 per pay period in `periods/`. The window also keeps what it shows on its
-Activity tab in `activity_log.txt`. These are personal records and are not
-committed.
+Activity tab in `activity_log.txt`, and each check saves what the site said
+(holds, free books, leaderboard, follow-ups) in `site_status.json`. These are
+personal records and are not committed.
+
+The site only gives back your latest 500 reviews, so `records_log.json` is the
+one full record of your work. Once a week, before it is next written, a dated
+copy is kept in `backups/` (the newest 12 are kept). If the log is ever
+damaged, the next check carries on from the newest backup and keeps the
+damaged file beside it.

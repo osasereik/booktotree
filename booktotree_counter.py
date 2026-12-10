@@ -20,6 +20,12 @@ Outputs (next to this script):
     periods/          the same, one file per pay period (1st-15th, 16th-end
                       of month)
     period_summary.txt  the current week's and period's totals at a glance
+    site_status.json  what the site said at the last check: the books you
+                      hold and when each hold ends, the books free to take,
+                      your place on the leaderboard, follow-ups on your work
+    backups/          a dated copy of records_log.json, one a week (the site
+                      only gives back your latest 500 reviews, so the log is
+                      the one full record); the newest 12 are kept
     config.json       your settings and usernames (created on first run).
                       Passwords are not in it: they are kept in Windows
                       Credential Manager.
@@ -57,6 +63,17 @@ Settings in config.json:
     show_widget              window only: show the small always-on-top panel
                              with today's and this week's progress (default
                              true); widget_pos is where you last dragged it
+    notify_hold_expiry       window only: notify when a hold on a book has
+                             under 4 hours left (default true)
+    notify_free_books        window only: notify when a book you could take
+                             becomes free while you are holding one, or while
+                             auto_claim is off (default true)
+    notify_follow_ups        window only: notify when a new follow-up is
+                             raised on your work (default true)
+    live_updates             window only: follow the site's live feed and
+                             check at once when a book you could take comes
+                             free or you finish the one you hold, instead of
+                             waiting for the timer (default true)
 
 Only one copy runs on a timer at a time: starting a second one brings up the
 first instead. Uses only the Python standard library (Python 3.8+).
@@ -68,11 +85,13 @@ import getpass
 import json
 import os
 import re
+import shutil
 import socket
 import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
 
@@ -85,6 +104,12 @@ PERIOD_DIR = os.path.join(HERE, "periods")
 WEEK_DIR = os.path.join(HERE, "weeks")
 SUMMARY_TXT = os.path.join(HERE, "period_summary.txt")
 ACTIVITY_LOG = os.path.join(HERE, "activity_log.txt")
+STATUS_JSON = os.path.join(HERE, "site_status.json")
+BACKUP_DIR = os.path.join(HERE, "backups")
+BACKUPS_KEPT = 12
+HOLD_WARNING_HOURS = 4     # the site marks a hold "expires soon" at the same point
+SITE_EXTRAS_MINUTES = 10   # the leaderboard and follow-ups are re-read no more often
+STAGES = ("extraction", "merge", "tree")
 INSTANCE_PORT = 47631  # this computer only; shows whether a copy is already running
 DEFAULT_INTERVAL_MINUTES = 30
 DEFAULTS = {
@@ -98,6 +123,10 @@ DEFAULTS = {
     "notify_on_grab": True,
     "close_to_tray": True,
     "show_widget": True,
+    "notify_hold_expiry": True,
+    "notify_free_books": True,
+    "notify_follow_ups": True,
+    "live_updates": True,
 }
 RETIRED_SETTINGS = ("target_hours_per_period",)  # the target is per week now
 
@@ -560,6 +589,65 @@ def fmt_time(minutes):
     return "%d min (%.2f hrs)" % (round(minutes), minutes / 60.0)
 
 
+# What the review history says about each book is kept on its log entry as
+# "reviews": {time of the review: {"stage", "tier", "outcome", "seconds"}}.
+# The site only returns the latest 500 reviews, so they are added to, never
+# replaced.
+def entry_reviews(entry):
+    """A book's reviews, oldest first, as (time, details) pairs."""
+    reviews = entry.get("reviews")
+    if not isinstance(reviews, dict):
+        return []
+    return sorted((k, v) for k, v in reviews.items() if isinstance(v, dict))
+
+
+def entry_stages(entry):
+    """'extraction, merge': the stages I reviewed this book at."""
+    found = {r.get("stage") for _at, r in entry_reviews(entry)}
+    known = [s for s in STAGES if s in found]
+    return ", ".join(known + sorted(s for s in found if s and s not in STAGES))
+
+
+def entry_tiers(entry):
+    """'lead', 'reviewer' or 'lead, reviewer': what I reviewed it as."""
+    return ", ".join(sorted({r.get("tier") for _at, r in entry_reviews(entry) if r.get("tier")}))
+
+
+def entry_outcome(entry):
+    """How the latest review of the book ended: 'approved' or 'rejected'."""
+    reviews = entry_reviews(entry)
+    return (reviews[-1][1].get("outcome") or "") if reviews else ""
+
+
+def entry_seconds(entry):
+    """Seconds the site timed me on this book (only while its tab was in front)."""
+    return sum(int(r.get("seconds") or 0) for _at, r in entry_reviews(entry))
+
+
+def site_seconds(log, start, end):
+    """Seconds the site timed me, over the reviews dated start to end
+    (YYYY-MM-DD, both included). It is the site's own timer, which only runs
+    while a book's tab is in front: a rough figure, and not what is credited."""
+    total = 0
+    for e in log.values():
+        for at, r in entry_reviews(e):
+            d = parse_when(at)
+            if d and start <= d.strftime("%Y-%m-%d") <= end:
+                total += int(r.get("seconds") or 0)
+    return total
+
+
+def stage_counts(entries):
+    """'2 extraction, 1 merge' for a list of books; '' when nothing is known."""
+    counts = {}
+    for e in entries:
+        for s in entry_stages(e).split(", "):
+            if s:
+                counts[s] = counts.get(s, 0) + 1
+    order = [s for s in STAGES if s in counts] + sorted(s for s in counts if s not in STAGES)
+    return ", ".join("%d %s" % (counts[s], s) for s in order)
+
+
 def write_period_files(log, now):
     """One CSV per week and per pay period; returns the summary text for the
     current week and period."""
@@ -587,11 +675,14 @@ def write_period_files(log, now):
             with open(os.path.join(folder, "%s_to_%s.csv" % (start, end)),
                       "w", newline="", encoding="utf-8-sig") as f:
                 w = csv.writer(f)
-                w.writerow(["Book ID", "Title", "Individuals", "Date done", "Minutes credited", "Hours credited"])
+                w.writerow(["Book ID", "Title", "Individuals", "Date done", "Minutes credited", "Hours credited",
+                            "Stage", "Reviewed as", "Outcome", "Minutes on the site"])
                 for e in entries:
                     m = e.get("individuals", 0) / 1000.0 * rate
                     w.writerow([e.get("book_id"), e.get("title"), e.get("individuals"),
-                                (e.get("done_at") or "")[:10], round(m, 1), round(m / 60.0, 2)])
+                                (e.get("done_at") or "")[:10], round(m, 1), round(m / 60.0, 2),
+                                entry_stages(e), entry_tiers(e), entry_outcome(e),
+                                round(entry_seconds(e) / 60.0, 1)])
                 w.writerow([])
                 w.writerow(["", kind.capitalize(), "%s to %s" % (start, end)])
                 w.writerow(["", "Books done", len(entries)])
@@ -603,6 +694,8 @@ def write_period_files(log, now):
                 w.writerow(["", "Minutes left", round(left_min, 1)])
                 w.writerow(["", "Hours left", round(left_min / 60.0, 2)])
                 w.writerow(["", "Individuals left to reach target", names_left])
+                w.writerow(["", "Minutes on the site (site's own timer)",
+                            round(site_seconds(log, start, end) / 60.0, 1)])
 
             if span == current:
                 lines += [
@@ -613,6 +706,11 @@ def write_period_files(log, now):
                     "  Time left:    %s  = about %d more individuals" % (fmt_time(left_min), names_left),
                     "  Pace:         %s" % pace_text(pace(log, span, now)),
                 ]
+                if stage_counts(entries):
+                    lines.append("  By stage:     %s" % stage_counts(entries))
+                on_site = site_seconds(log, start, end)
+                if on_site:
+                    lines.append("  On the site:  %s by the site's own timer" % fmt_time(on_site / 60.0))
 
     for e in log.values():
         if e.get("currently_working_on") and not e.get("done_at"):
@@ -769,6 +867,26 @@ class SignInRejected(Exception):
 
 
 _reviewer_rejected = set()  # reviewer sign-in details the server has refused
+_other_ids = set()          # my ids under other sign-ins (the reviewer one)
+
+
+def sign_in_once(username, password, role):
+    """One try, no waiting and nothing printed. Returns (token, user)."""
+    try:
+        login = api("/api/auth/login", body={
+            "identifier": username, "password": password, "role": role, "remember": False})
+    except RuntimeError as e:
+        if "HTTP 401" in str(e) or "HTTP 403" in str(e):
+            raise SignInRejected(str(e))
+        raise
+    return login["token"], login["user"]
+
+
+def sign_out(token, role):
+    try:
+        api("/api/auth/logout", token, body={}, role=role)
+    except RuntimeError:
+        pass
 
 
 def sign_in(username, password, role):
@@ -776,12 +894,8 @@ def sign_in(username, password, role):
     # At laptop start-up the Wi-Fi may not be connected yet: retry for ~5 minutes.
     for attempt in range(20):
         try:
-            login = api("/api/auth/login", body={
-                "identifier": username, "password": password, "role": role, "remember": False})
-            return login["token"], login["user"]
+            return sign_in_once(username, password, role)
         except RuntimeError as e:
-            if "HTTP 401" in str(e) or "HTTP 403" in str(e):
-                raise SignInRejected(str(e))
             if "Could not reach" not in str(e) or attempt == 19:
                 raise
             print("No connection yet, retrying in 15s...")
@@ -814,6 +928,8 @@ def grab_as_reviewer():
         print("Note: could not sign in as reviewer this time (%s)" % e)
         return None
     print("Signed in as %s (reviewer) to look for a book" % (user.get("name") or details[0]))
+    if user.get("id"):
+        _other_ids.add(user["id"])  # so a book held under this sign-in is known as mine
     try:
         books = fetch_books(token, "reviewer")
         if any(is_holding(b, user.get("id")) for b in books):
@@ -824,14 +940,399 @@ def grab_as_reviewer():
         print("Note: could not look for a reviewer book this time (%s)" % e)
         return None
     finally:
+        sign_out(token, "reviewer")
+
+
+# ------------------------------------------------------- what the site says
+def read_status():
+    """What the last check saved about the site (see site_check)."""
+    try:
+        with open(STATUS_JSON, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def site_tz():
+    """This computer's time zone in a form the site accepts, so that its
+    "today" and "this week" are mine."""
+    offset = datetime.now().astimezone().utcoffset()
+    hours = offset.total_seconds() / 3600.0 if offset is not None else 0
+    if hours and hours == int(hours):
+        return "Etc/GMT%+d" % -int(hours)  # the sign really is the other way round
+    return "UTC"
+
+
+def ordinal(n):
+    """1 -> '1st', 22 -> '22nd', 113 -> '113th'."""
+    if 10 <= n % 100 <= 20:
+        return "%dth" % n
+    return "%d%s" % (n, {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th"))
+
+
+def fmt_left(seconds):
+    """'21 h 14 min', '48 min' or 'expired'."""
+    if seconds <= 0:
+        return "expired"
+    minutes = int(seconds // 60)
+    if minutes >= 60:
+        return "%d h %02d min" % (minutes // 60, minutes % 60)
+    return "%d min" % max(minutes, 1)
+
+
+def my_ids(user, books, known=()):
+    """Every id the site knows me by. The lead and the reviewer sign-ins are
+    separate accounts for one person, so a book grabbed as reviewer is held
+    under another id than the one the checks sign in with."""
+    ids = {user.get("id")} | _other_ids
+    ids.update(i for i in (known or ()) if isinstance(i, str))
+    person = user.get("person")
+    if person:
+        for b in books:
+            if b.get("reviewerPerson") == person and b.get("reviewerId"):
+                ids.add(b["reviewerId"])
+    ids.discard(None)
+    return ids
+
+
+def my_holds(books, ids):
+    """The books I hold right now, each with how far through it I am and when
+    the hold ends (a hold lasts 24 hours from opening the book)."""
+    out = []
+    for b in books:
+        lock = b.get("lock") or {}
+        if lock.get("heldById") not in ids:
+            continue
+        stage = lock.get("stage") or b.get("lockStage") or b.get("stage") or ""
+        reviewed, total = lock.get("pagesReviewed"), lock.get("pagesTotal")
+        if stage == "tree":
+            reviewed, total = (b.get("tree") or {}).get("peopleReviewed"), None
+        out.append({
+            "book_id": b.get("id"),
+            "title": b.get("title") or "(untitled)",
+            "individuals": book_size(b),
+            "role": lock.get("heldByRole") or "",
+            "stage": stage,
+            "since": lock.get("since"),
+            "expires_at": lock.get("expiresAt"),
+            "reviewed": reviewed if isinstance(reviewed, (int, float)) else None,
+            "total": total if isinstance(total, (int, float)) else None,
+            "unit": "people" if stage == "tree" else ("pages" if stage == "extraction" else "buckets"),
+        })
+    out.sort(key=lambda h: h.get("expires_at") or "9999")
+    return out
+
+
+def hold_seconds_left(hold, now=None):
+    """Seconds until a hold ends (negative once it has), or None if unknown."""
+    ends = parse_when(hold.get("expires_at"))
+    return (ends - (now or datetime.now())).total_seconds() if ends else None
+
+
+def hold_progress(hold):
+    """'120 of 5,787 buckets reviewed', or '' when the site doesn't say."""
+    if hold.get("reviewed") is None:
+        return ""
+    if hold.get("total"):
+        return "{:,} of {:,} {} reviewed".format(int(hold["reviewed"]), int(hold["total"]), hold.get("unit") or "")
+    return "{:,} {} reviewed".format(int(hold["reviewed"]), hold.get("unit") or "")
+
+
+def _place(people, mine, count_of):
+    """My place among the people on a leaderboard: None until I have done
+    something, as "24th of 24" would say nothing."""
+    if not mine:
+        return None
+    return 1 + sum(1 for p in people if count_of(p) > mine)
+
+
+def fetch_rank(token, role):
+    """My books and my place on the site's leaderboard: today, this week and
+    all-time. A book counts once for each stage it is reviewed at."""
+    tz = urllib.parse.quote(site_tz(), safe="")
+    out = {}
+
+    board = api("/api/leaderboard?tz=" + tz, token, role=role) or {}
+    people = [p for p in as_list(board, "people") if isinstance(p, dict)]
+    me = next((p for p in people if p.get("you")), None)
+    for key in ("today", "week"):
+        if not me:
+            break
+        total_of = lambda p: (p.get(key) or {}).get("total") or 0
+        counts = me.get(key) or {}
+        out[key] = {
+            "count": total_of(me), "place": _place(people, total_of(me), total_of), "of": len(people),
+            "stages": {s: counts.get(s) or 0 for s in STAGES},
+            "team": (((board.get("team") or {}).get(key)) or {}).get("total"),
+        }
+
+    board = api("/api/leaderboard/all-time?tz=" + tz, token, role=role) or {}
+    people = [p for p in as_list(board, "people") if isinstance(p, dict)]
+    me = next((p for p in people if p.get("you")), None)
+    if me:
+        total_of = lambda p: (p.get("range") or {}).get("total") or 0
+        counts = me.get("range") or {}
+        out["all_time"] = {
+            "count": total_of(me), "place": _place(people, total_of(me), total_of), "of": len(people),
+            "stages": {s: counts.get(s) or 0 for s in STAGES},
+            "team": ((board.get("team") or {}).get("range") or {}).get("total"),
+            "since": board.get("from"), "active_days": me.get("activeDays"),
+        }
+    return out
+
+
+def rank_text(rank, key):
+    """'1st of 24' for today, week or all_time; '' when not known or nothing done."""
+    r = (rank or {}).get(key) or {}
+    return "%s of %d" % (ordinal(r["place"]), r["of"]) if r.get("place") and r.get("of") else ""
+
+
+def fetch_follow_ups(token, role, ids):
+    """The follow-ups leads have raised on my work (warnings left open, fixes
+    made), newest first."""
+    out = []
+    for e in as_list(api("/api/follow-ups", token, role=role), "entries"):
+        if not isinstance(e, dict) or (e.get("reviewer") or {}).get("id") not in ids:
+            continue
+        where, book, lead = e.get("where") or {}, e.get("book") or {}, e.get("lead") or {}
+        out.append({
+            "id": str(e.get("id")), "at": e.get("at") or "", "kind": e.get("kind") or "",
+            "book": book.get("title") or str(where.get("book") or ""),
+            "person": where.get("personName") or "", "problem": e.get("problem") or "",
+            "note": e.get("note") or "", "by": lead.get("byName") or "",
+        })
+    out.sort(key=lambda f: f["at"], reverse=True)
+    return out
+
+
+def follow_up_kind(kind):
+    return {"open-warning": "warning left open", "fix": "fix made"}.get(kind, str(kind).replace("-", " "))
+
+
+def site_check(books, user, token, role, ids, grabbed, now, old):
+    """Works out what the window shows about the site besides the counting -
+    the books I hold and when each hold ends, the books free to take, my place
+    on the leaderboard, follow-ups on my work - and saves it. Returns the
+    things worth a notification, as [{"title", "message"}, ...]."""
+    same_user = old.get("user_id") == user.get("id")
+    status = {"updated": now.strftime("%Y-%m-%d %H:%M"), "user_id": user.get("id"), "role": role,
+              "my_ids": sorted(ids)}
+    alerts = []
+
+    # The books I hold. One warning for each hold once it is close to ending.
+    holds = status["holds"] = my_holds(books, ids)
+    warned = old.get("warned_holds") if isinstance(old.get("warned_holds"), dict) else {}
+    status["warned_holds"] = {}
+    for h in holds:
+        left = hold_seconds_left(h, now)
+        if left is None:
+            continue
+        details = [d for d in ("as " + h["role"] if h["role"] else "", hold_progress(h)) if d]
+        print("Hold on %s: %s%s" % (h["title"], "has expired" if left <= 0 else "ends in " + fmt_left(left),
+                                    "  (%s)" % ", ".join(details) if details else ""))
+        if left <= HOLD_WARNING_HOURS * 3600:
+            key = str(h["book_id"])
+            status["warned_holds"][key] = h["expires_at"]
+            if warned.get(key) != h["expires_at"] and flag("notify_hold_expiry"):
+                if left <= 0:
+                    alerts.append({"title": "Your hold on a book has expired",
+                                   "message": "%s\nSomeone else can take it now." % h["title"]})
+                else:
+                    alerts.append({"title": "Your hold ends in %s" % fmt_left(left),
+                                   "message": "%s\n%s" % (h["title"], hold_progress(h) or "Open it to keep working.")})
+
+    # Books free to take, within the size limits: for this sign-in and, for a
+    # lead, for the reviewer sign-in as well.
+    free = status["free"] = {}
+    for r in [role] + (["reviewer"] if role == "lead" else []):
+        found = free_books(books, user, r)
+        free[r] = {"count": len(found), "largest": book_size(found[0]) if found else 0,
+                   "title": (found[0].get("title") or "") if found else ""}
+    print("Free right now: " + ", ".join(
+        "%d %s book%s%s" % (f["count"], r, "" if f["count"] == 1 else "s",
+                            " (largest {:,} individuals)".format(f["largest"]) if f["count"] else "")
+        for r, f in free.items()))
+    before = ((old.get("free") or {}).get(role) or {}).get("count") if same_user else None
+    if free[role]["count"] and before == 0 and not grabbed and flag("notify_free_books"):
+        more = free[role]["count"] - 1
+        alerts.append({"title": "A %s book is free to take" % role,
+                       "message": "{}\n{:,} individuals{}".format(
+                           free[role]["title"], free[role]["largest"],
+                           ", and %d more free" % more if more else "")})
+
+    # The leaderboard and the follow-ups change slowly and are bigger to
+    # fetch: keep the last answer for a few minutes.
+    status["rank"] = old.get("rank") if same_user and isinstance(old.get("rank"), dict) else {}
+    status["follow_ups"] = old.get("follow_ups") if same_user and isinstance(old.get("follow_ups"), list) else []
+    seen = old.get("follow_ups_seen") if same_user and isinstance(old.get("follow_ups_seen"), list) else None
+    status["extras_at"] = old.get("extras_at") if same_user else 0
+    try:
+        recent = 0 <= time.time() - float(status["extras_at"] or 0) < SITE_EXTRAS_MINUTES * 60
+    except (TypeError, ValueError):
+        recent = False
+    if not recent:
+        fetched = True
         try:
-            api("/api/auth/logout", token, body={}, role="reviewer")
-        except RuntimeError:
-            pass
+            status["rank"] = fetch_rank(token, role)
+        except (RuntimeError, TypeError, AttributeError, KeyError, ValueError) as e:
+            print("Note: leaderboard not available (%s)" % e)
+            fetched = False
+        try:
+            mine = fetch_follow_ups(token, role, ids)
+            new = [f for f in mine if f["id"] not in (seen or [])]
+            # The first time, everything is "new": say nothing, just remember it.
+            if new and seen is not None and flag("notify_follow_ups"):
+                first = new[0]
+                alerts.append({"title": "New follow-up on your work" if len(new) == 1
+                               else "%d new follow-ups on your work" % len(new),
+                               "message": "%s: %s\n%s" % (follow_up_kind(first["kind"]).capitalize(),
+                                                          first["problem"] or "(no description)", first["book"])})
+            status["follow_ups"] = mine
+            seen = sorted(set(seen or []) | {f["id"] for f in mine})[-3000:]
+        except (RuntimeError, TypeError, AttributeError, KeyError, ValueError) as e:
+            print("Note: follow-ups not available (%s)" % e)
+            fetched = False
+        if fetched:
+            status["extras_at"] = time.time()
+    status["follow_ups_seen"] = seen
+
+    places = [(label, rank_text(status["rank"], key), ((status["rank"].get(key) or {}).get("count")))
+              for key, label in (("today", "today"), ("week", "this week"), ("all_time", "all-time"))]
+    if any(text for _l, text, _c in places):
+        print("Leaderboard: " + ", ".join(
+            "%s %s (%s book%s)" % (label, text, count, "" if count == 1 else "s")
+            for label, text, count in places if text))
+    if status["follow_ups"]:
+        print("Follow-ups on your work: %d" % len(status["follow_ups"]))
+
+    for a in alerts:
+        print("! %s - %s" % (a["title"], a["message"].replace("\n", " / ")))
+    write_json(STATUS_JSON, status)
+    return alerts
+
+
+def feed(token, timeout=1800):
+    """The site's live feed, the one that keeps its own pages up to date.
+    Yields each message as it arrives (a dict, such as {"type": "book",
+    "book": {...}}) and None for the lines in between. Ends, or raises
+    RuntimeError or OSError, when the connection does. The site sends
+    nothing at all while nothing is happening, so the wait for the next line
+    has to be a long one."""
+    req = urllib.request.Request(BASE_URL + "/api/stream?token=" + urllib.parse.quote(token, safe=""),
+                                 headers={"Accept": "text/event-stream", "Cache-Control": "no-cache"})
+    try:
+        resp = urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        raise RuntimeError("/api/stream -> HTTP %s" % e.code)
+    except urllib.error.URLError as e:
+        raise RuntimeError("Could not reach %s (%s)" % (BASE_URL, e.reason))
+    with resp:
+        data = []
+        for raw in resp:
+            line = raw.decode("utf-8", "replace").rstrip("\r\n")
+            if line.startswith("data:"):
+                data.append(line[5:].lstrip(" "))
+                continue
+            message = None
+            if not line and data:  # a blank line ends a message
+                try:
+                    message = json.loads("\n".join(data))
+                except ValueError:
+                    message = None
+                data = []
+            yield message if isinstance(message, dict) else None
+
+
+def feed_book(message):
+    """The book a live-feed message is about, when it carries the whole book."""
+    if not isinstance(message, dict) or message.get("type") != "book":
+        return None
+    book = message.get("book")
+    return book if isinstance(book, dict) and "review" in book else None
+
+
+def feed_book_id(message):
+    """The id of the book a live-feed message is about. Most messages only
+    name the book that changed (its id and title, or a line of the site's
+    activity record) without saying what it is like now."""
+    if not isinstance(message, dict):
+        return None
+    if message.get("type") == "book" and isinstance(message.get("book"), dict):
+        return message["book"].get("id")
+    if message.get("type") == "audit" and isinstance(message.get("entry"), dict):
+        return message["entry"].get("bookId")
+    return None
+
+
+def fetch_book(book_id, token, role):
+    """One book as the site has it now, or None if it can't be read."""
+    try:
+        book = api("/api/books/%s" % urllib.parse.quote(str(book_id), safe=""), token, role=role)
+    except RuntimeError as e:
+        if "HTTP 401" in str(e):  # signed out: let the caller sign in again
+            raise
+        return None
+    return book if isinstance(book, dict) and "review" in book else None
+
+
+# ---------------------------------------------------------------- the log
+def load_log():
+    """The books logged so far. If the file has been damaged, the newest
+    weekly backup that still reads is used instead."""
+    if not os.path.exists(LOG_JSON):
+        return {}
+    try:
+        with open(LOG_JSON, encoding="utf-8") as f:
+            return json.load(f).get("books", {})
+    except (ValueError, AttributeError):
+        pass
+    for name in reversed(backup_files()):
+        try:
+            with open(os.path.join(BACKUP_DIR, name), encoding="utf-8") as f:
+                books = json.load(f).get("books", {})
+        except (OSError, ValueError, AttributeError):
+            continue
+        damaged = LOG_JSON + ".damaged"
+        shutil.copyfile(LOG_JSON, damaged)
+        print("records_log.json could not be read: carrying on from the backup %s. "
+              "The damaged file is kept as %s." % (name, os.path.basename(damaged)))
+        return books
+    raise ValueError("records_log.json could not be read and there is no backup of it. "
+                     "Nothing has been changed; fix or remove the file.")
+
+
+def backup_files():
+    try:
+        names = os.listdir(BACKUP_DIR)
+    except OSError:
+        return []
+    return sorted(n for n in names if re.fullmatch(r"records_log_\d{4}-\d{2}-\d{2}\.json", n))
+
+
+def backup_log(now):
+    """Once a week, before the log is next written, keep a dated copy of it.
+    Returns the copy's path when one was made."""
+    target = os.path.join(BACKUP_DIR, "records_log_%s.json" % week_of(now)[0])
+    if os.path.exists(target) or not os.path.exists(LOG_JSON):
+        return None
+    try:
+        with open(LOG_JSON, encoding="utf-8") as f:  # never keep a copy of a damaged file
+            if not json.load(f).get("books"):
+                return None
+        os.makedirs(BACKUP_DIR, exist_ok=True)
+        shutil.copyfile(LOG_JSON, target + ".tmp")
+        os.replace(target + ".tmp", target)
+        for name in backup_files()[:-BACKUPS_KEPT]:
+            os.remove(os.path.join(BACKUP_DIR, name))
+    except (OSError, ValueError, AttributeError):
+        return None
+    return target
 
 
 def run_once(username, password, role):
-    """One check. Returns {"grabbed": the book taken for you, or None}."""
+    """One check. Returns {"grabbed": the book taken for you, or None,
+    "alerts": things worth a notification, as [{"title", "message"}, ...]}."""
     token, user = sign_in(username, password, role)
     uid = user["id"]
     print("Signed in as %s (%s)" % (user.get("name") or username, role))
@@ -848,12 +1349,16 @@ def run_once(username, password, role):
         if grabbed:
             books = fetch_books(token, role)
     by_id = {b.get("id"): b for b in books}
+    old_status = read_status()
+    ids = my_ids(user, books, old_status.get("my_ids") if old_status.get("user_id") == uid else ())
 
     # Books I have touched before, from my review history.
     # done_dates: the first time each book shows up in my history, which
     # decides the period the book is credited to (each book is credited once).
+    # reviews: what the history says about each review (stage, outcome, time).
     history_ids = set()
     done_dates = {}
+    reviews = {}
     try:
         history = api("/api/me/review-history", token, role=role) or {}
         for ev in as_list(history, "events"):
@@ -864,6 +1369,13 @@ def run_once(username, password, role):
             when = parse_when(ev.get("at"))
             if when and (bid not in done_dates or when < done_dates[bid]):
                 done_dates[bid] = when
+            if when:
+                timed = ev.get("pace") if isinstance(ev.get("pace"), dict) else {}
+                seconds = timed.get("dwellSeconds")
+                reviews.setdefault(bid, {})[str(ev.get("at"))] = {
+                    "stage": ev.get("stage") or "", "tier": ev.get("tier") or "",
+                    "outcome": ev.get("outcome") or ev.get("verdict") or "",
+                    "seconds": int(seconds) if isinstance(seconds, (int, float)) else 0}
             # A finished book may have left the main list; keep it countable.
             if bid not in by_id:
                 by_id[bid] = {"id": bid, "title": ev.get("title")}
@@ -871,16 +1383,14 @@ def run_once(username, password, role):
         print("Note: review history not available (%s)" % e)
 
     # Load the existing log so books that later leave the site stay counted.
-    log = {}
-    if os.path.exists(LOG_JSON):
-        with open(LOG_JSON, encoding="utf-8") as f:
-            log = json.load(f).get("books", {})
+    log = load_log()
 
     now_dt = datetime.now()
+    backup = backup_log(now_dt)
     now = now_dt.strftime("%Y-%m-%d %H:%M")
     current_titles = []
     for bid, book in by_id.items():
-        current = is_current(book, uid)
+        current = any(is_current(book, i) for i in ids)  # under either sign-in
         if not (current or is_mine(book, uid) or bid in history_ids):
             continue
         try:
@@ -900,6 +1410,10 @@ def run_once(username, password, role):
         })
         if bid in done_dates:
             entry["done_at"] = done_dates[bid].strftime("%Y-%m-%d %H:%M")
+        if bid in reviews:
+            if not isinstance(entry.get("reviews"), dict):
+                entry["reviews"] = {}
+            entry["reviews"].update(reviews[bid])
         log[key] = entry
         if current:
             current_titles.append("%s — %d individuals" % (entry["title"], count))
@@ -916,10 +1430,12 @@ def run_once(username, password, role):
     rows = sorted(log.values(), key=lambda e: (not e.get("currently_working_on"), e.get("title", "").lower()))
     with open(LOG_CSV, "w", newline="", encoding="utf-8-sig") as f:
         w = csv.writer(f)
-        w.writerow(["Book ID", "Title", "Individuals", "Status", "Currently working on", "First seen", "Last checked"])
+        w.writerow(["Book ID", "Title", "Individuals", "Status", "Currently working on", "First seen", "Last checked",
+                    "Stage", "Reviewed as", "Outcome", "Minutes on the site"])
         for e in rows:
             w.writerow([e.get("book_id"), e.get("title"), e.get("individuals"), e.get("status"),
-                        "yes" if e.get("currently_working_on") else "", e.get("first_seen"), e.get("last_checked")])
+                        "yes" if e.get("currently_working_on") else "", e.get("first_seen"), e.get("last_checked"),
+                        entry_stages(e), entry_tiers(e), entry_outcome(e), round(entry_seconds(e) / 60.0, 1)])
         w.writerow([])
         w.writerow(["", "TOTAL (%d books)" % len(rows), total])
 
@@ -935,12 +1451,19 @@ def run_once(username, password, role):
     print()
     print(write_period_files(log, now_dt))
     print("Saved to", LOG_CSV)
+    if backup:
+        print("Weekly backup of the log kept as", backup)
 
+    # The rest of what the window shows. None of it is allowed to spoil the
+    # counting above, whatever the site sends back.
+    alerts = []
     try:
-        api("/api/auth/logout", token, body={}, role=role)
-    except RuntimeError:
-        pass
-    return {"grabbed": grabbed}
+        alerts = site_check(books, user, token, role, ids, grabbed, now_dt, old_status)
+    except (RuntimeError, OSError, TypeError, AttributeError, KeyError, ValueError) as e:
+        print("Note: could not read the rest of the site's figures this time (%s)" % e)
+
+    sign_out(token, role)
+    return {"grabbed": grabbed, "alerts": alerts}
 
 
 def main():
