@@ -23,7 +23,9 @@ from tkinter import messagebox, ttk
 
 import booktotree_counter as core
 
-GREEN = "#2f6b4f"
+GREEN = "#2f6b4f"   # progress up to the target
+BLUE = "#2563eb"    # progress beyond the target
+TROUGH = "#e5e7eb"
 MUTED = "#6b7280"
 BG = "#f6f5f1"
 
@@ -119,7 +121,6 @@ class App(tk.Tk):
         st.configure("Head.TLabel", font=("Segoe UI", 14, "bold"))
         st.configure("Treeview", rowheight=26, fieldbackground="white", background="white")
         st.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"))
-        st.configure("green.Horizontal.TProgressbar", background=GREEN, troughcolor="#e5e7eb")
 
     def _build(self):
         top = ttk.Frame(self, padding=(14, 12, 14, 4))
@@ -181,8 +182,13 @@ class App(tk.Tk):
         self.c_names = self._card(cards, "Individuals done", 2)
         self.c_books = self._card(cards, "Books done", 3)
 
-        self.progress = ttk.Progressbar(t, style="green.Horizontal.TProgressbar", maximum=100)
+        # Drawn by hand so one bar can carry two colours: green up to the
+        # target, blue for anything done beyond it.
+        self.progress_parts = (0.0, 0.0)   # share of the bar that is green, blue
+        self.progress = tk.Canvas(t, height=18, bg=TROUGH, highlightthickness=1,
+                                  highlightbackground="#c4c7cc")
         self.progress.pack(fill="x")
+        self.progress.bind("<Configure>", lambda e: self.draw_progress())
         self.progress_label = ttk.Label(t, text="", style="Muted.TLabel")
         self.progress_label.pack(anchor="w", pady=(2, 10))
 
@@ -463,14 +469,23 @@ class App(tk.Tk):
         self.c_names[1].configure(text="{:,} more to reach target".format(int(round(left / rate * 1000))))
         self.c_books[0].configure(text=str(len(entries)))
         self.c_books[1].configure(text="target %s hrs" % fmt_hours(target / 60))
-        pct = min(100.0, done / target * 100) if target else 0
-        self.progress.configure(value=pct)
+        pct = done / target * 100 if target else 0
+        if done > target > 0:
+            # Past the target the whole bar stands for the time done: green
+            # is the target's share of it and blue is the extra.
+            self.progress_parts = (target / done, 1 - target / done)
+        else:
+            self.progress_parts = (pct / 100, 0.0)
+        self.draw_progress()
         note = ""
         if kind == "period":
             note = "  (%s hrs a day x %d weekdays)" % (
                 fmt_hours(core.get_setting("target_hours_per_week") / 5.0), core.span_weekdays(period))
+        over = ""
+        if done > target:
+            over = "  -  %s hrs over (blue)" % fmt_hours((done - target) / 60)
         self.progress_label.configure(
-            text="%.1f%% of the %s hour target%s" % (pct, fmt_hours(target / 60), note))
+            text="%.1f%% of the %s hour target%s%s" % (pct, fmt_hours(target / 60), note, over))
 
         tree = self.period_tree
         tree.delete(*tree.get_children())
@@ -485,6 +500,17 @@ class App(tk.Tk):
                     tree.insert("", "end", tags=("progress",), values=(
                         e.get("title"), "{:,}".format(e.get("individuals", 0)), "",
                         "%.1f" % m, "%.2f" % (m / 60), "in progress"))
+
+    def draw_progress(self):
+        bar = self.progress
+        bar.delete("all")
+        width, height = bar.winfo_width(), bar.winfo_height()
+        green, blue = self.progress_parts
+        split = int(round(width * green))
+        if split > 0:
+            bar.create_rectangle(0, 0, split, height, fill=GREEN, width=0)
+        if blue > 0:
+            bar.create_rectangle(split, 0, width, height, fill=BLUE, width=0)
 
     def show_all(self):
         tree = self.all_tree
