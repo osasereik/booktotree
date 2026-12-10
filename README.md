@@ -17,9 +17,14 @@ stops checking when it is closed.
 
 ## While it is running
 
+- A small dark panel stays on top of other windows and shows today's hours
+  against the day's 8 and this week's against the week's 40. Green is progress
+  towards the target, blue is anything past it. Drag it anywhere (the spot is
+  remembered), double-click it to open the window, right-click it for a menu.
+  Switch it off on the Settings tab or from the icon's menu.
 - Closing the window leaves it running as a green "bt" icon by the clock.
-  Click the icon to open the window; right-click it to check now or to quit.
-  Hover over it for this week's hours.
+  Click the icon to open the window; right-click it to check now, to show or
+  hide the panel, or to quit. Hover over it for today's and this week's hours.
 - Only one copy runs at a time. Starting it again brings up the window of the
   copy that is already running.
 - A Windows notification appears when a book is grabbed for you.
@@ -60,6 +65,8 @@ version is moved there the first time it is needed.
 - `notify_on_grab` - show a notification when a book is grabbed (default true)
 - `close_to_tray` - closing the window keeps it running by the clock (default
   true)
+- `show_widget` - show the floating panel (default true); `widget_pos` is
+  where it was last dragged to
 
 ## Output
 

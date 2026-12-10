@@ -54,6 +54,9 @@ Settings in config.json:
                              book is grabbed (default true)
     close_to_tray            window only: closing the window keeps it running
                              as an icon by the clock (default true)
+    show_widget              window only: show the small always-on-top panel
+                             with today's and this week's progress (default
+                             true); widget_pos is where you last dragged it
 
 Only one copy runs on a timer at a time: starting a second one brings up the
 first instead. Uses only the Python standard library (Python 3.8+).
@@ -94,6 +97,7 @@ DEFAULTS = {
     "max_book_individuals": 0,  # 0 = no limit
     "notify_on_grab": True,
     "close_to_tray": True,
+    "show_widget": True,
 }
 RETIRED_SETTINGS = ("target_hours_per_period",)  # the target is per week now
 

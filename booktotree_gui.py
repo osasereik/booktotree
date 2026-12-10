@@ -2,11 +2,15 @@
 """
 booktotree records counter - window version
 -------------------------------------------
-Shows your progress for a week or a pay period (time done, time left, books
-done, the pace needed), every book you have worked on, and lets you change
-the settings and check the server on demand. It keeps checking on the timer
-for as long as it is running: closing the window leaves it running as an
-icon by the clock (right-click the icon to quit).
+Shows your progress for today and for a week or a pay period (time done, time
+left, books done, the pace needed), every book you have worked on, and lets
+you change the settings and check the server on demand. It keeps checking on
+the timer for as long as it is running: closing the window leaves it running
+as an icon by the clock (right-click the icon to quit).
+
+A small panel that stays on top of other windows shows today's and this
+week's progress at a glance. Drag it anywhere; double-click it to open the
+window; right-click it for a menu.
 
 Run:  python booktotree_gui.py      (or double-click booktotree_autorun.bat)
 Needs booktotree_counter.py in the same folder. The icon by the clock and the
@@ -31,12 +35,31 @@ try:  # the icon by the clock, and notifications
 except Exception:  # not installed, or no desktop to show an icon on
     pystray = None
 
-GREEN = "#2f6b4f"   # progress up to the target
-BLUE = "#2563eb"    # progress beyond the target
-TROUGH = "#e5e7eb"
-MUTED = "#6b7280"
-BG = "#f6f5f1"
 APP_NAME = "booktotree records counter"
+
+# Window colours. The green and blue of the meters were checked as a pair for
+# colour-blind separation and contrast; change them together, not one at a time.
+PAGE = "#f9f9f9"        # behind everything
+SURFACE = "#ffffff"     # tiles, tables, fields
+INK = "#191919"         # text
+INK2 = "#666666"        # secondary text
+LINE = "#e7e7e7"        # hairlines round tiles
+EDGE = "#c2c2c2"        # borders of buttons and fields
+GREEN = "#008a17"       # progress up to the target
+GREEN_DARK = "#00740f"
+BLUE = "#257de0"        # progress beyond the target
+TRACK = "#dcefdf"       # the unfilled part of a meter: a pale step of the green
+SELECT = "#dbeafe"
+STATUS = {"ok": "#0aac23", "busy": "#fbb315", "bad": "#dc3c3d", "idle": EDGE}
+
+# The floating panel is dark so it reads over any wallpaper or window.
+W_SURFACE = "#191919"
+W_INK = "#efefef"
+W_INK2 = "#9c9c9c"
+W_LINE = "#474747"
+W_GREEN = "#0aac23"
+W_BLUE = "#338ced"
+W_TRACK = "#1f3a23"
 
 read_cfg = core.read_config
 write_cfg = core.write_config
@@ -71,6 +94,41 @@ def day_label(day):
     return datetime.strptime(day, "%Y-%m-%d").strftime("%a %d %b %Y")
 
 
+def meter_parts(done, target):
+    """The share of a meter that is green (up to the target) and blue (past
+    it). Past the target the whole meter stands for the time done."""
+    if target > 0 and done > target:
+        return target / done, 1 - target / done
+    if target > 0:
+        return done / target, 0.0
+    return (0.0, 1.0) if done > 0 else (0.0, 0.0)   # no target: any work is extra
+
+
+def draw_meter(canvas, x0, x1, y, thick, parts, track, fill, over, tag="meter"):
+    """A thin meter with rounded ends, centred on height y, from x0 to x1."""
+    canvas.delete(tag)
+    r = thick / 2.0
+
+    def piece(a, b, colour):
+        b = max(b, a + thick + 1)   # never thinner than a dot
+        canvas.create_line(a + r, y, b - r, y, fill=colour, width=thick, capstyle="round", tags=tag)
+
+    green, blue = parts
+    width = x1 - x0
+    if width <= thick:
+        return
+    if blue <= 0:
+        piece(x0, x1, track)
+        if green > 0:
+            piece(x0, x0 + width * min(green, 1.0), fill)
+    elif green <= 0:
+        piece(x0, x1, over)
+    else:   # two pieces with a small gap between them
+        split = x0 + width * green
+        piece(x0, max(x0 + thick + 1, split - 1), fill)
+        piece(min(x1 - thick - 1, split + 1), x1, over)
+
+
 def make_icon(size=64):
     """The app's icon: 'bt' in white on a green tile."""
     image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
@@ -98,31 +156,126 @@ class QueueWriter:
         pass
 
 
+class Glance(tk.Toplevel):
+    """The small panel that stays on top of other windows: today's and this
+    week's progress. Drag to move, double-click to open the main window,
+    right-click for a menu."""
+
+    WIDTH, HEIGHT = 240, 92
+    PAD = 14
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        self.overrideredirect(True)          # no title bar, no taskbar button
+        self.attributes("-topmost", True)
+        c = self.canvas = tk.Canvas(self, width=self.WIDTH, height=self.HEIGHT, bg=W_SURFACE,
+                                    highlightthickness=1, highlightbackground=W_LINE, cursor="fleur")
+        c.pack()
+        self.rows = {}
+        for i, (key, name) in enumerate((("today", "Today"), ("week", "This week"))):
+            y = 17 + i * 40
+            c.create_text(self.PAD, y, anchor="w", text=name, fill=W_INK2, font=("Segoe UI", 9))
+            value = c.create_text(self.WIDTH - self.PAD, y, anchor="e", fill=W_INK,
+                                  font=("Segoe UI Semibold", 10))
+            self.rows[key] = (value, y + 17)
+        c.bind("<ButtonPress-1>", self._grab)
+        c.bind("<B1-Motion>", self._drag)
+        c.bind("<ButtonRelease-1>", self._drop)
+        c.bind("<Double-Button-1>", lambda e: app.show_window())
+        c.bind("<Button-3>", self._menu)
+        self._offset = (0, 0)
+        self._moved = False
+        self._place()
+
+    def _place(self):
+        """Where it was last dragged to, or the bottom right corner; always
+        somewhere on the screen."""
+        self.update_idletasks()
+        w, h = self.WIDTH + 2, self.HEIGHT + 2
+        pos = read_cfg().get("widget_pos")
+        try:
+            x, y = int(pos[0]), int(pos[1])
+        except (TypeError, ValueError, IndexError, KeyError):
+            x, y = self.winfo_screenwidth() - w - 24, self.winfo_screenheight() - h - 72
+        left, top = self.winfo_vrootx(), self.winfo_vrooty()
+        right = left + max(self.winfo_vrootwidth(), self.winfo_screenwidth())
+        bottom = top + max(self.winfo_vrootheight(), self.winfo_screenheight())
+        x = min(max(x, left), right - w)
+        y = min(max(y, top), bottom - h)
+        self.geometry("+%d+%d" % (x, y))
+
+    def _grab(self, event):
+        self._offset = (event.x_root - self.winfo_x(), event.y_root - self.winfo_y())
+        self._moved = False
+
+    def _drag(self, event):
+        self.geometry("+%d+%d" % (event.x_root - self._offset[0], event.y_root - self._offset[1]))
+        self._moved = True
+
+    def _drop(self, _event):
+        if self._moved:   # remember the spot for next time
+            cfg = read_cfg()
+            cfg["widget_pos"] = [self.winfo_x(), self.winfo_y()]
+            write_cfg(cfg)
+
+    def _menu(self, event):
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label="Open booktotree", command=self.app.show_window)
+        menu.add_command(label="Check now", command=self.app.check_now)
+        menu.add_separator()
+        menu.add_command(label="Hide this panel", command=lambda: self.app.set_widget(False))
+        menu.add_command(label="Quit booktotree", command=lambda: self.app.after(10, self.app.destroy))
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def show(self, glance):
+        """glance: minutes done and targeted, for today and for this week."""
+        for key in ("today", "week"):
+            done, target = glance[key], glance[key + "_target"]
+            value, y = self.rows[key]
+            if target > 0:
+                text = "%.2f / %s hrs" % (done / 60.0, fmt_hours(target / 60.0))
+            else:
+                text = "%.2f hrs  ·  day off" % (done / 60.0)
+            self.canvas.itemconfigure(value, text=text)
+            draw_meter(self.canvas, self.PAD, self.WIDTH - self.PAD, y, 6, meter_parts(done, target),
+                       W_TRACK, W_GREEN, W_BLUE, tag="meter_" + key)
+
+
 class App(tk.Tk):
     def __init__(self, lock=None):
         super().__init__()
         self.title(APP_NAME)
-        self.geometry("920x620")
-        self.minsize(900, 600)
-        self.configure(bg=BG)
+        self.geometry("960x680")
+        self.minsize(920, 640)
+        self.configure(bg=PAGE)
 
         self.q = queue.Queue()
         self.busy = False
         self.paused = False
         self.next_at = None
         self.last_msg = ""
+        self.health = "idle"          # ok / busy / bad / idle: the dot beside the status
         self.password = None          # kept in memory only if not saved
         self.spans = {}               # "week" / "period" -> spans in the selector
         self.boxes = {}               # "week" / "period" -> its selector
         self.log = {}
+        self.glance = {"today": 0.0, "today_target": 0.0, "week": 0.0, "week_target": 0.0}
+        self.shown_day = ""           # the date the figures were last worked out for
         self.tray = None              # the icon by the clock, when available
         self.tray_hint_shown = False
+        self.widget = None            # the floating panel, when switched on
+        self.widget_on = False
 
         self._style()
         self._build()
         self._load_activity()
-        self._start_tray()
         self.refresh()
+        self.apply_widget()
+        # The icon goes last: it runs on a thread of its own that would keep a
+        # half-started copy alive, unseen, if anything above had failed.
+        self._start_tray()
+        self._update_tray()
         self.protocol("WM_DELETE_WINDOW", self.on_close)
         if lock:  # a second copy being started brings this window forward instead
             core.answer_other_copies(lock, lambda: self.q.put(("show", None)))
@@ -135,53 +288,132 @@ class App(tk.Tk):
         st = ttk.Style(self)
         if "clam" in st.theme_names():
             st.theme_use("clam")
-        st.configure(".", background=BG, font=("Segoe UI", 10))
-        st.configure("TNotebook", background=BG)
-        st.configure("Card.TFrame", background="white", relief="solid", borderwidth=1)
-        st.configure("CardTitle.TLabel", background="white", foreground=MUTED, font=("Segoe UI", 9))
-        st.configure("CardValue.TLabel", background="white", font=("Segoe UI", 18, "bold"))
-        st.configure("CardSub.TLabel", background="white", foreground=MUTED, font=("Segoe UI", 9))
-        st.configure("Muted.TLabel", foreground=MUTED)
-        st.configure("Head.TLabel", font=("Segoe UI", 14, "bold"))
-        st.configure("Section.TLabel", font=("Segoe UI", 10, "bold"))
-        st.configure("Treeview", rowheight=26, fieldbackground="white", background="white")
-        st.configure("Treeview.Heading", font=("Segoe UI", 9, "bold"))
+        st.configure(".", background=PAGE, foreground=INK, font=("Segoe UI", 10),
+                     bordercolor=EDGE, lightcolor=SURFACE, darkcolor=SURFACE, focuscolor=PAGE)
+        st.configure("Head.TLabel", font=("Segoe UI Semibold", 15))
+        st.configure("Muted.TLabel", foreground=INK2)
+        st.configure("Section.TLabel", font=("Segoe UI Semibold", 10))
+
+        # Tiles
+        st.configure("Caption.TLabel", background=SURFACE, foreground=INK2, font=("Segoe UI", 9))
+        st.configure("Hero.TLabel", background=SURFACE, font=("Segoe UI Semibold", 22))
+        st.configure("HeroOf.TLabel", background=SURFACE, foreground=INK2, font=("Segoe UI", 11))
+        st.configure("Stat.TLabel", background=SURFACE, font=("Segoe UI Semibold", 15))
+
+        # Tabs: flat, the selected one white with dark text
+        st.configure("TNotebook", background=PAGE, bordercolor=LINE, lightcolor=PAGE, darkcolor=PAGE,
+                     tabmargins=(0, 0, 0, 0))
+        st.configure("TNotebook.Tab", background=PAGE, foreground=INK2, bordercolor=PAGE,
+                     lightcolor=PAGE, darkcolor=PAGE, padding=(18, 8), font=("Segoe UI", 10))
+        st.map("TNotebook.Tab",
+               background=[("selected", SURFACE), ("active", "#f0f0f0")],
+               foreground=[("selected", INK)],
+               bordercolor=[("selected", LINE)],
+               lightcolor=[("selected", SURFACE)],
+               font=[("selected", ("Segoe UI Semibold", 10))])
+
+        # Buttons: quiet by default, green for the main action
+        st.configure("TButton", background=SURFACE, foreground=INK, bordercolor=EDGE,
+                     lightcolor=SURFACE, darkcolor=SURFACE, padding=(12, 5))
+        st.map("TButton", background=[("disabled", PAGE), ("pressed", "#e7e7e7"), ("active", "#f0f0f0")],
+               foreground=[("disabled", EDGE)])
+        st.configure("Accent.TButton", background=GREEN, foreground="#ffffff", bordercolor=GREEN,
+                     lightcolor=GREEN, darkcolor=GREEN, font=("Segoe UI Semibold", 10))
+        st.map("Accent.TButton",
+               background=[("disabled", "#9cc9a3"), ("pressed", GREEN_DARK), ("active", GREEN_DARK)],
+               bordercolor=[("disabled", "#9cc9a3"), ("active", GREEN_DARK)],
+               lightcolor=[("disabled", "#9cc9a3"), ("active", GREEN_DARK)],
+               darkcolor=[("disabled", "#9cc9a3"), ("active", GREEN_DARK)],
+               foreground=[("disabled", "#ffffff")])
+
+        st.configure("TEntry", fieldbackground=SURFACE, bordercolor=EDGE, padding=4)
+        st.configure("TCombobox", fieldbackground=SURFACE, background=SURFACE, bordercolor=EDGE,
+                     arrowcolor=INK2, padding=4)
+        st.map("TCombobox", fieldbackground=[("readonly", SURFACE)], background=[("readonly", SURFACE)],
+               selectbackground=[("readonly", SURFACE)], selectforeground=[("readonly", INK)])
+        st.map("TCheckbutton", background=[("active", PAGE)])
+        st.map("TRadiobutton", background=[("active", PAGE)])
+
+        st.configure("Treeview", rowheight=28, fieldbackground=SURFACE, background=SURFACE,
+                     bordercolor=LINE, lightcolor=SURFACE, darkcolor=SURFACE)
+        st.configure("Treeview.Heading", background=PAGE, foreground=INK2, bordercolor=LINE,
+                     lightcolor=PAGE, darkcolor=PAGE, relief="flat", padding=(8, 6),
+                     font=("Segoe UI Semibold", 9))
+        st.map("Treeview.Heading", background=[("active", PAGE)])
+        st.map("Treeview", background=[("selected", SELECT)], foreground=[("selected", INK)])
+        st.configure("Vertical.TScrollbar", background="#dcdcdc", troughcolor=PAGE, bordercolor=PAGE,
+                     lightcolor="#dcdcdc", darkcolor="#dcdcdc", arrowcolor=INK2, gripcount=0)
+        st.map("Vertical.TScrollbar", background=[("active", EDGE)])
 
     def _build(self):
-        top = ttk.Frame(self, padding=(14, 12, 14, 4))
+        top = ttk.Frame(self, padding=(18, 14, 18, 6))
         top.pack(fill="x")
-        ttk.Label(top, text=APP_NAME, style="Head.TLabel").pack(side="left")
-        self.check_btn = ttk.Button(top, text="Check now", command=self.check_now)
+        ttk.Label(top, text="booktotree", style="Head.TLabel").pack(side="left")
+        ttk.Label(top, text="records counter", style="Muted.TLabel",
+                  font=("Segoe UI", 11)).pack(side="left", padx=(8, 0), pady=(4, 0))
+        self.check_btn = ttk.Button(top, text="Check now", style="Accent.TButton", command=self.check_now)
         self.check_btn.pack(side="right")
         self.status = ttk.Label(top, text="", style="Muted.TLabel")
-        self.status.pack(side="right", padx=12)
+        self.status.pack(side="right", padx=(6, 14))
+        self.dot = tk.Canvas(top, width=10, height=10, bg=PAGE, highlightthickness=0)
+        self.dot.pack(side="right")
 
         nb = ttk.Notebook(self)
-        nb.pack(fill="both", expand=True, padx=14, pady=(4, 12))
+        nb.pack(fill="both", expand=True, padx=18, pady=(6, 16))
         self.nb = nb
-        self.tab_period = ttk.Frame(nb, padding=12)
-        self.tab_all = ttk.Frame(nb, padding=12)
-        self.tab_settings = ttk.Frame(nb, padding=16)
-        self.tab_log = ttk.Frame(nb, padding=12)
-        nb.add(self.tab_period, text="  Progress  ")
-        nb.add(self.tab_all, text="  All books  ")
-        nb.add(self.tab_settings, text="  Settings  ")
-        nb.add(self.tab_log, text="  Activity  ")
+        self.tab_period = ttk.Frame(nb, padding=16)
+        self.tab_all = ttk.Frame(nb, padding=16)
+        self.tab_settings = ttk.Frame(nb, padding=(20, 16))
+        self.tab_log = ttk.Frame(nb, padding=16)
+        nb.add(self.tab_period, text="Progress")
+        nb.add(self.tab_all, text="All books")
+        nb.add(self.tab_settings, text="Settings")
+        nb.add(self.tab_log, text="Activity")
 
         self._build_period()
         self._build_all()
         self._build_settings()
         self._build_log()
 
+    def _tile(self, parent, col, pad=14):
+        box = tk.Frame(parent, bg=SURFACE, highlightbackground=LINE, highlightthickness=1)
+        box.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 10, 0))
+        inner = tk.Frame(box, bg=SURFACE)
+        inner.pack(fill="both", expand=True, padx=pad, pady=12)
+        return inner
+
+    def _panel(self, parent, col):
+        """A tile with a caption, a headline figure, a meter and a note."""
+        inner = self._tile(parent, col, pad=16)
+        caption = ttk.Label(inner, style="Caption.TLabel")
+        caption.pack(anchor="w")
+        line = tk.Frame(inner, bg=SURFACE)
+        line.pack(anchor="w", pady=(0, 6))
+        value = ttk.Label(line, text="-", style="Hero.TLabel")
+        value.pack(side="left")
+        of = ttk.Label(line, style="HeroOf.TLabel")
+        of.pack(side="left", padx=(6, 0), pady=(9, 0))
+        meter = tk.Canvas(inner, height=10, bg=SURFACE, highlightthickness=0)
+        meter.pack(fill="x")
+        note = ttk.Label(inner, style="Caption.TLabel")
+        note.pack(anchor="w", pady=(7, 0))
+        panel = {"caption": caption, "value": value, "of": of, "meter": meter, "note": note,
+                 "parts": (0.0, 0.0)}
+        meter.bind("<Configure>", lambda e: self._draw_panel(panel))
+        return panel
+
+    def _draw_panel(self, panel):
+        bar = panel["meter"]
+        draw_meter(bar, 0, bar.winfo_width(), 5, 8, panel["parts"], TRACK, GREEN, BLUE)
+
     def _card(self, parent, title, col):
-        """Returns the card's (value, small print, title) labels."""
-        card = ttk.Frame(parent, style="Card.TFrame", padding=(12, 10))
-        card.grid(row=0, column=col, sticky="nsew", padx=(0 if col == 0 else 8, 0))
-        head = ttk.Label(card, text=title, style="CardTitle.TLabel")
+        """A small tile for one figure. Returns its (value, small print, title) labels."""
+        inner = self._tile(parent, col)
+        head = ttk.Label(inner, text=title, style="Caption.TLabel")
         head.pack(anchor="w")
-        value = ttk.Label(card, text="-", style="CardValue.TLabel")
-        value.pack(anchor="w")
-        sub = ttk.Label(card, text="", style="CardSub.TLabel")
+        value = ttk.Label(inner, text="-", style="Stat.TLabel")
+        value.pack(anchor="w", pady=(1, 0))
+        sub = ttk.Label(inner, text="", style="Caption.TLabel")
         sub.pack(anchor="w")
         return value, sub, head
 
@@ -197,41 +429,43 @@ class App(tk.Tk):
             ttk.Radiobutton(row, text=text, value=kind, variable=self.view,
                             command=self.show_period).pack(side="left")
             box = ttk.Combobox(row, state="readonly", width=width)
-            box.pack(side="left", padx=(6, 20))
+            box.pack(side="left", padx=(6, 22))
             box.bind("<<ComboboxSelected>>", lambda e, k=kind: self.pick(k))
             self.boxes[kind] = box
 
+        # Today on the left, the chosen week or pay period on the right.
+        panels = ttk.Frame(t)
+        panels.pack(fill="x", pady=(14, 10))
+        panels.columnconfigure(0, weight=2, uniform="p")
+        panels.columnconfigure(1, weight=3, uniform="p")
+        self.p_today = self._panel(panels, 0)
+        self.p_span = self._panel(panels, 1)
+
         cards = ttk.Frame(t)
-        cards.pack(fill="x", pady=(12, 8))
+        cards.pack(fill="x", pady=(0, 12))
         for c in range(4):
             cards.columnconfigure(c, weight=1, uniform="c")
-        self.c_done = self._card(cards, "Time done", 0)
-        self.c_left = self._card(cards, "Time left", 1)
+        self.c_left = self._card(cards, "Time left", 0)
+        self.c_pace = self._card(cards, "Needed a day", 1)
         self.c_names = self._card(cards, "Individuals done", 2)
         self.c_books = self._card(cards, "Books done", 3)
-
-        # Drawn by hand so one bar can carry two colours: green up to the
-        # target, blue for anything done beyond it.
-        self.progress_parts = (0.0, 0.0)   # share of the bar that is green, blue
-        self.progress = tk.Canvas(t, height=18, bg=TROUGH, highlightthickness=1,
-                                  highlightbackground="#c4c7cc")
-        self.progress.pack(fill="x")
-        self.progress.bind("<Configure>", lambda e: self.draw_progress())
-        self.progress_label = ttk.Label(t, text="", style="Muted.TLabel")
-        self.progress_label.pack(anchor="w", pady=(2, 0))
-        self.pace_label = ttk.Label(t, text="")
-        self.pace_label.pack(anchor="w", pady=(2, 10))
 
         self.period_tree = self._tree(t, [
             ("title", "Book", 330, "w"), ("names", "Individuals", 90, "e"),
             ("date", "Date done", 100, "center"), ("min", "Minutes", 80, "e"),
             ("hrs", "Hours", 70, "e"), ("state", "", 110, "center")])
-        self.period_tree.tag_configure("progress", foreground=MUTED)
+        self.period_tree.tag_configure("progress", foreground=INK2)
 
     def _build_all(self):
         t = self.tab_all
-        self.all_total = ttk.Label(t, text="", style="Muted.TLabel")
-        self.all_total.pack(anchor="w", pady=(0, 8))
+        row = ttk.Frame(t)
+        row.pack(fill="x", pady=(0, 10))
+        ttk.Label(row, text="Find").pack(side="left")
+        self.find_var = tk.StringVar()
+        ttk.Entry(row, textvariable=self.find_var, width=34).pack(side="left", padx=(8, 14))
+        self.find_var.trace_add("write", lambda *_: self.show_all())
+        self.all_total = ttk.Label(row, text="", style="Muted.TLabel")
+        self.all_total.pack(side="left")
         self.all_tree = self._tree(t, [
             ("title", "Book", 330, "w"), ("names", "Individuals", 90, "e"),
             ("status", "Status on site", 120, "center"), ("date", "Date done", 100, "center"),
@@ -242,12 +476,21 @@ class App(tk.Tk):
         frame.pack(fill="both", expand=True)
         tree = ttk.Treeview(frame, columns=[c[0] for c in cols], show="headings")
         for key, text, width, anchor in cols:
-            tree.heading(key, text=text)
+            tree.heading(key, text=text, anchor=anchor)
             tree.column(key, width=width, anchor=anchor, stretch=(key == "title"))
+        tree.tag_configure("stripe", background="#fafafa")
         bar = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=bar.set)
+
+        def scrolled(first, last):   # show the bar only when there is something to scroll
+            bar.set(first, last)
+            needed = float(first) > 0.0 or float(last) < 1.0
+            if needed and not bar.winfo_ismapped():
+                bar.pack(side="right", fill="y")
+            elif not needed and bar.winfo_ismapped():
+                bar.pack_forget()
+
+        tree.configure(yscrollcommand=scrolled)
         tree.pack(side="left", fill="both", expand=True)
-        bar.pack(side="right", fill="y")
         return tree
 
     def _build_settings(self):
@@ -255,47 +498,53 @@ class App(tk.Tk):
         left = ttk.Frame(t)
         left.grid(row=0, column=0, sticky="nw")
         right = ttk.Frame(t)
-        right.grid(row=0, column=1, sticky="nw", padx=(32, 0))
+        right.grid(row=0, column=1, sticky="nw", padx=(40, 0))
 
         # Left: the numbers and switches, saved together with one button.
         self.set_vars = {}
-        fields = [
-            ("check_interval_minutes", "Check the server every (minutes)"),
-            ("minutes_per_1000_names", "Minutes credited per 1000 individuals"),
-            ("target_hours_per_week", "Target hours per week"),
-            ("min_book_individuals", "Smallest book to grab (individuals, 0 = any)"),
-            ("max_book_individuals", "Largest book to grab (individuals, 0 = any)"),
-        ]
-        for r, (key, label) in enumerate(fields):
-            ttk.Label(left, text=label).grid(row=r, column=0, sticky="w", pady=5)
-            var = tk.StringVar()
-            ttk.Entry(left, textvariable=var, width=10).grid(row=r, column=1, sticky="w", padx=12)
-            self.set_vars[key] = var
-
-        needs_tray = "" if pystray else "  (needs: pip install pystray)"
-        switches = [
-            ("auto_claim", "Grab a free book automatically when I am not holding one", True),
-            ("reviewer_fallback", "When no lead book is free, sign in as reviewer and grab a reviewer book", True),
-            ("notify_on_grab", "Notify me when a book is grabbed" + needs_tray, bool(pystray)),
-            ("close_to_tray", "Keep running by the clock when I close the window" + needs_tray, bool(pystray)),
-        ]
         self.flag_vars = {}
-        r = len(fields)
-        for key, label, usable in switches:
-            var = tk.BooleanVar()
+        self.autostart_var = tk.BooleanVar()
+        needs_tray = "" if pystray else "  (needs: pip install pystray)"
+        row = [0]
+
+        def heading(text):
+            ttk.Label(left, text=text, style="Section.TLabel").grid(
+                row=row[0], column=0, columnspan=2, sticky="w", pady=(0 if row[0] == 0 else 16, 4))
+            row[0] += 1
+
+        def number(key, label):
+            ttk.Label(left, text=label).grid(row=row[0], column=0, sticky="w", pady=3)
+            var = tk.StringVar()
+            ttk.Entry(left, textvariable=var, width=9).grid(row=row[0], column=1, sticky="w", padx=14)
+            self.set_vars[key] = var
+            row[0] += 1
+
+        def switch(key, label, usable=True, var=None):
+            var = var or tk.BooleanVar()
             box = ttk.Checkbutton(left, variable=var, text=label)
-            box.grid(row=r, column=0, columnspan=2, sticky="w", pady=(10 if r == len(fields) else 3, 0))
+            box.grid(row=row[0], column=0, columnspan=2, sticky="w", pady=2)
             if not usable:
                 box.state(["disabled"])
-            self.flag_vars[key] = var
-            r += 1
-        self.autostart_var = tk.BooleanVar()
-        box = ttk.Checkbutton(left, variable=self.autostart_var, text="Start when I sign in to Windows")
-        box.grid(row=r, column=0, columnspan=2, sticky="w", pady=(3, 0))
-        if not core.startup_file():
-            box.state(["disabled"])
-        ttk.Button(left, text="Save settings", command=self.save_settings).grid(
-            row=r + 1, column=0, sticky="w", pady=(14, 0))
+            if key:
+                self.flag_vars[key] = var
+            row[0] += 1
+
+        heading("Checking and credit")
+        number("check_interval_minutes", "Check the server every (minutes)")
+        number("minutes_per_1000_names", "Minutes credited per 1000 individuals")
+        number("target_hours_per_week", "Target hours per week")
+        heading("Grabbing books")
+        switch("auto_claim", "Grab a free book automatically when I am not holding one")
+        switch("reviewer_fallback", "When no lead book is free, sign in as reviewer and grab a reviewer book")
+        number("min_book_individuals", "Smallest book to grab (individuals, 0 = any)")
+        number("max_book_individuals", "Largest book to grab (individuals, 0 = any)")
+        heading("Running")
+        switch("show_widget", "Show the floating panel with today's and this week's progress")
+        switch("notify_on_grab", "Notify me when a book is grabbed" + needs_tray, bool(pystray))
+        switch("close_to_tray", "Keep running by the clock when I close the window" + needs_tray, bool(pystray))
+        switch(None, "Start when I sign in to Windows", bool(core.startup_file()), self.autostart_var)
+        ttk.Button(left, text="Save settings", style="Accent.TButton", command=self.save_settings).grid(
+            row=row[0], column=0, sticky="w", pady=(16, 0))
 
         # Right: sign-ins and days off, each changed through its own button.
         ttk.Label(right, text="Sign-in", style="Section.TLabel").pack(anchor="w")
@@ -315,15 +564,18 @@ class App(tk.Tk):
         ttk.Button(right, text="Days off", command=self.edit_days_off).pack(anchor="w")
 
         ttk.Label(t, text="Files are saved in: " + core.HERE, style="Muted.TLabel").grid(
-            row=1, column=0, columnspan=2, sticky="w", pady=(24, 0))
+            row=1, column=0, columnspan=2, sticky="w", pady=(20, 0))
         self.load_settings()
 
     def _build_log(self):
-        self.log_text = tk.Text(self.tab_log, wrap="word", state="disabled", bg="white",
-                                relief="solid", borderwidth=1, font=("Consolas", 9))
+        ttk.Label(self.tab_log, text="Everything the checks report. Also kept in activity_log.txt.",
+                  style="Muted.TLabel").pack(anchor="w", pady=(0, 8))
+        self.log_text = tk.Text(self.tab_log, wrap="word", state="disabled", bg=SURFACE, fg=INK,
+                                relief="flat", highlightthickness=1, highlightbackground=LINE,
+                                highlightcolor=LINE, padx=10, pady=8, font=("Consolas", 9))
         self.log_text.pack(fill="both", expand=True)
 
-    # ------------------------------------------- icon by the clock, closing
+    # ---------------------------- icon by the clock, floating panel, closing
     def _start_tray(self):
         if not pystray:
             return
@@ -336,6 +588,8 @@ class App(tk.Tk):
             menu = pystray.Menu(
                 pystray.MenuItem("Open booktotree", lambda *_: self.q.put(("show", None)), default=True),
                 pystray.MenuItem("Check now", lambda *_: self.q.put(("check", None))),
+                pystray.MenuItem("Floating panel", lambda *_: self.q.put(("widget", None)),
+                                 checked=lambda item: self.widget_on),
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Quit", lambda *_: self.q.put(("quit", None))))
             self.tray = pystray.Icon("booktotree", image, APP_NAME, menu)
@@ -350,6 +604,29 @@ class App(tk.Tk):
                 self.tray.notify(message, title)
             except Exception:
                 pass
+
+    def apply_widget(self):
+        """Show or remove the floating panel to match the setting."""
+        want = core.flag("show_widget")
+        if want and not self.widget:
+            self.widget = Glance(self)
+            self.widget.show(self.glance)
+        elif not want and self.widget:
+            self.widget.destroy()
+            self.widget = None
+        self.widget_on = want
+        if self.tray:   # keep the tick in the icon's menu in step
+            try:
+                self.tray.update_menu()
+            except Exception:
+                pass
+
+    def set_widget(self, on):
+        cfg = read_cfg()
+        cfg["show_widget"] = bool(on)
+        write_cfg(cfg)
+        self.apply_widget()
+        self.flag_vars["show_widget"].set(bool(on))
 
     def show_window(self):
         self.deiconify()
@@ -437,6 +714,7 @@ class App(tk.Tk):
             self.next_at = time.time() + values["check_interval_minutes"] * 60
         core.write_period_files(read_log(), datetime.now())
         self.refresh()
+        self.apply_widget()
         self.status.configure(text="Settings saved")
 
     def ask_credentials(self, force=False):
@@ -449,10 +727,11 @@ class App(tk.Tk):
         self.show_window()   # the question must not open behind a hidden window
         win = tk.Toplevel(self)
         win.title("Sign in to booktotree")
+        win.configure(bg=PAGE)
         win.transient(self)
         win.grab_set()
         win.resizable(False, False)
-        body = ttk.Frame(win, padding=18)
+        body = ttk.Frame(win, padding=20)
         body.pack()
         user_var = tk.StringVar(value=cfg.get("username", ""))
         pass_var = tk.StringVar()
@@ -477,7 +756,7 @@ class App(tk.Tk):
             result["v"] = (user_var.get().strip(), pass_var.get(), role_var.get())
             win.destroy()
 
-        ttk.Button(body, text="Sign in", command=ok).grid(row=4, column=1, sticky="e")
+        ttk.Button(body, text="Sign in", style="Accent.TButton", command=ok).grid(row=4, column=1, sticky="e")
         win.bind("<Return>", ok)
         (pass_entry if user_var.get() else user_entry).focus_set()
         self.wait_window(win)
@@ -506,10 +785,11 @@ class App(tk.Tk):
         cfg = read_cfg()
         win = tk.Toplevel(self)
         win.title("Reviewer sign-in")
+        win.configure(bg=PAGE)
         win.transient(self)
         win.grab_set()
         win.resizable(False, False)
-        body = ttk.Frame(win, padding=18)
+        body = ttk.Frame(win, padding=20)
         body.pack()
         ttk.Label(body, justify="left", style="Muted.TLabel", text=(
             "Your sign-in for the reviewer role. It is used only to grab a book:\n"
@@ -542,7 +822,7 @@ class App(tk.Tk):
         buttons.grid(row=4, column=0, columnspan=2, sticky="e")
         if saved:
             ttk.Button(buttons, text="Remove", command=remove).pack(side="left", padx=(0, 8))
-        ttk.Button(buttons, text="Save", command=ok).pack(side="left")
+        ttk.Button(buttons, text="Save", style="Accent.TButton", command=ok).pack(side="left")
         win.bind("<Return>", ok)
         (pass_entry if user_var.get() else user_entry).focus_set()
         self.wait_window(win)
@@ -570,17 +850,21 @@ class App(tk.Tk):
         days = sorted(core.days_off())
         win = tk.Toplevel(self)
         win.title("Days off")
+        win.configure(bg=PAGE)
         win.transient(self)
         win.grab_set()
         win.resizable(False, False)
-        body = ttk.Frame(win, padding=18)
+        body = ttk.Frame(win, padding=20)
         body.pack()
         per_day = fmt_hours(core.get_setting("target_hours_per_week") / 5.0)
         ttk.Label(body, justify="left", style="Muted.TLabel", text=(
             "Public holidays and leave. Each weekday listed takes %s hours off\n"
             "the target of its week and its pay period." % per_day)).grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
-        listbox = tk.Listbox(body, height=9, width=34, selectmode="extended", activestyle="none")
+        listbox = tk.Listbox(body, height=9, width=34, selectmode="extended", activestyle="none",
+                             bg=SURFACE, fg=INK, relief="flat", highlightthickness=1,
+                             highlightbackground=EDGE, highlightcolor=EDGE,
+                             selectbackground=SELECT, selectforeground=INK, font=("Segoe UI", 10))
         listbox.grid(row=1, column=0, columnspan=2, sticky="ew")
         ttk.Label(body, text="Add a day (YYYY-MM-DD)").grid(row=2, column=0, sticky="w", pady=(10, 4))
         day_var = tk.StringVar(value=datetime.now().strftime("%Y-%m-%d"))
@@ -642,11 +926,14 @@ class App(tk.Tk):
         creds = self.ask_credentials()
         if not creds:
             self.paused = True
-            self.status.configure(text="Not signed in - open Settings to sign in")
+            self.health = "idle"
+            self.last_msg = "Not signed in - open Settings to sign in"
+            self._show_status(self.last_msg)
             return
         self.busy = True
+        self.health = "busy"
         self.check_btn.configure(state="disabled")
-        self.status.configure(text="Checking the server...")
+        self._show_status("Checking the server...")
         self.q.put(("log", "=== Check at %s ===\n" % datetime.now().strftime("%Y-%m-%d %H:%M")))
         threading.Thread(target=self._worker, args=creds, daemon=True).start()
 
@@ -670,6 +957,8 @@ class App(tk.Tk):
                     self.show_window()
                 elif kind == "check":
                     self.check_now()
+                elif kind == "widget":    # the tick in the icon's menu
+                    self.set_widget(not core.flag("show_widget"))
                 elif kind == "quit":
                     self.destroy()
                     return
@@ -685,6 +974,7 @@ class App(tk.Tk):
         self.next_at = time.time() + core.get_interval() * 60
         stamp = datetime.now().strftime("%H:%M")
         if kind == "done":
+            self.health = "ok"
             self.last_msg = "Last check %s" % stamp
             grabbed = (payload or {}).get("grabbed")
             if grabbed:
@@ -695,6 +985,7 @@ class App(tk.Tk):
             self.refresh()
         elif kind == "rejected":
             self.paused = True
+            self.health = "bad"
             self.last_msg = "Sign-in rejected"
             self._append_log("Sign-in was rejected: %s\n" % payload)
             self.show_window()
@@ -702,21 +993,29 @@ class App(tk.Tk):
                                  "The server did not accept the username or password.\n"
                                  "Open Settings and choose Change sign-in.")
         else:
+            self.health = "bad"
             self.last_msg = "Check failed at %s (will retry)" % stamp
             self._append_log("Error: %s\n" % payload)
         self._append_log("\n")
+        self._show_status(self.last_msg)   # at once, not at the next tick of the clock
+
+    def _show_status(self, text):
+        self.status.configure(text=text)
+        self.dot.delete("all")
+        self.dot.create_oval(1, 1, 9, 9, fill=STATUS[self.health], outline="")
 
     def _tick(self):
         if not self.busy:
             if self.paused:
-                self.status.configure(text=self.last_msg or "Paused")
+                self._show_status(self.last_msg or "Paused")
             elif self.next_at:
                 left = int(self.next_at - time.time())
                 if left <= 0:
                     self.check_now()
                 else:
-                    self.status.configure(
-                        text="%s  |  next check in %d:%02d" % (self.last_msg, left // 60, left % 60))
+                    self._show_status("%s  |  next check in %d:%02d" % (self.last_msg, left // 60, left % 60))
+        if datetime.now().strftime("%Y-%m-%d") != self.shown_day:   # midnight: "today" starts again
+            self.refresh()
         self.after(1000, self._tick)
 
     # ------------------------------------------------------------ activity
@@ -760,6 +1059,7 @@ class App(tk.Tk):
     def refresh(self):
         self.log = read_log()
         now = datetime.now()
+        self.shown_day = now.strftime("%Y-%m-%d")
         for kind, (span_of, _folder) in core.SPANS.items():
             current = span_of(now)
             found = {current}
@@ -775,13 +1075,25 @@ class App(tk.Tk):
             self.spans[kind] = spans
             box.configure(values=[span_label(s) + ("  (current)" if s == current else "") for s in spans])
             box.current(spans.index(keep) if keep in spans else 0)
+
+        # Today and this week: the Today tile, the floating panel and the icon.
+        week = core.pace(self.log, core.week_of(now), now)
+        self.glance = {"today": week["today"], "week": week["done"], "week_target": week["target"],
+                       "today_target": core.target_minutes((self.shown_day, self.shown_day))}
+        self.show_today(now)
         self.show_period()
         self.show_all()
-        if self.tray:   # hovering over the icon shows this week at a glance
+        if self.widget:
+            self.widget.show(self.glance)
+        self._update_tray()
+
+    def _update_tray(self):
+        """Hovering over the icon by the clock shows today and this week."""
+        if self.tray:
             try:
-                week = core.pace(self.log, core.week_of(now), now)
-                self.tray.title = "booktotree - this week %s of %s hrs" % (
-                    fmt_hours(week["done"] / 60), fmt_hours(week["target"] / 60))
+                g = self.glance
+                self.tray.title = "booktotree - today %s hrs, this week %s of %s hrs" % (
+                    fmt_hours(g["today"] / 60), fmt_hours(g["week"] / 60), fmt_hours(g["week_target"] / 60))
             except Exception:
                 pass
 
@@ -789,6 +1101,25 @@ class App(tk.Tk):
         """A week or a pay period was chosen from its selector."""
         self.view.set(kind)
         self.show_period()
+
+    def show_today(self, now):
+        done, target = self.glance["today"], self.glance["today_target"]
+        p = self.p_today
+        p["caption"].configure(text="Today  ·  %s" % now.strftime("%a %d %b").replace(" 0", " "))
+        p["value"].configure(text="%.2f hrs" % (done / 60))
+        if target > 0:
+            p["of"].configure(text="of %s" % fmt_hours(target / 60))
+            if done > target:
+                note = "Day's target reached, %s hrs over" % fmt_hours((done - target) / 60)
+            else:
+                note = "%s hrs to go for the day" % fmt_hours((target - done) / 60)
+        else:
+            p["of"].configure(text="")
+            weekend = now.weekday() >= 5
+            note = "No target today: %s" % ("weekend" if weekend else "day off")
+        p["note"].configure(text=note)
+        p["parts"] = meter_parts(done, target)
+        self._draw_panel(p)
 
     def show_period(self):
         kind = self.view.get()
@@ -802,9 +1133,32 @@ class App(tk.Tk):
         done = names / 1000.0 * rate
         left = max(0.0, target - done)
         over = done - target if done > target > 0 else 0.0
+        current = period == span_of(now)
 
-        self.c_done[0].configure(text="%.2f hrs" % (done / 60))
-        self.c_done[1].configure(text="%d minutes" % round(done))
+        # The big tile for the chosen week or pay period.
+        p = self.p_span
+        p["caption"].configure(text="%s  ·  %s" % ("Week" if kind == "week" else "Pay period", span_label(period)))
+        p["value"].configure(text="%.2f hrs" % (done / 60))
+        p["of"].configure(text="of %s" % fmt_hours(target / 60) if target > 0 else "")
+        off = core.span_days_off(period)
+        if target <= 0:
+            text = "No target: every working day here is a day off"
+        else:
+            text = "%.1f%% of the %s hour target" % (done / target * 100, fmt_hours(target / 60))
+            if kind == "period" or off:
+                working = core.span_weekdays(period)
+                text += "  (%s hrs a day x %d working day%s%s)" % (
+                    fmt_hours(core.get_setting("target_hours_per_week") / 5.0), working,
+                    "" if working == 1 else "s",
+                    ", %d day%s off" % (off, "" if off == 1 else "s") if off else "")
+            if over:
+                text += "  -  %s hrs over (blue)" % fmt_hours(over / 60)
+        p["note"].configure(text=text)
+        p["parts"] = meter_parts(done, target)
+        self._draw_panel(p)
+        self.progress_label = p["note"]
+
+        # The four small figures.
         if over:
             self.c_left[2].configure(text="Time over")
             self.c_left[0].configure(text="%.2f hrs" % (over / 60))
@@ -818,41 +1172,27 @@ class App(tk.Tk):
         self.c_names[0].configure(text="{:,}".format(names))
         self.c_names[1].configure(text=names_note)
         self.c_books[0].configure(text=str(len(entries)))
-        self.c_books[1].configure(text="target %s hrs" % fmt_hours(target / 60))
-
-        pct = done / target * 100 if target else 0
-        if over:
-            # Past the target the whole bar stands for the time done: green
-            # is the target's share of it and blue is the extra.
-            self.progress_parts = (target / done, 1 - target / done)
+        self.c_books[1].configure(text="%.2f hrs a book on average" % (done / 60 / len(entries)) if entries else "none yet")
+        if not current:
+            self.c_pace[0].configure(text="-")
+            self.c_pace[1].configure(text="this one has ended" if period[1] < self.shown_day else "not started yet")
         else:
-            self.progress_parts = (pct / 100, 0.0)
-        self.draw_progress()
-
-        off = core.span_days_off(period)
-        if target <= 0:
-            text = "No target: every working day here is a day off"
-        else:
-            text = "%.1f%% of the %s hour target" % (pct, fmt_hours(target / 60))
-            if kind == "period" or off:
-                working = core.span_weekdays(period)
-                text += "  (%s hrs a day x %d working day%s%s)" % (
-                    fmt_hours(core.get_setting("target_hours_per_week") / 5.0), working,
-                    "" if working == 1 else "s",
-                    ", %d day%s off" % (off, "" if off == 1 else "s") if off else "")
-            if over:
-                text += "  -  %s hrs over (blue)" % fmt_hours(over / 60)
-        self.progress_label.configure(text=text)
-
-        current = period == span_of(now)
-        self.pace_label.configure(text=core.pace_text(core.pace(self.log, period, now)) if current else "")
+            pace = core.pace(self.log, period, now)
+            if pace["target"] <= 0 or pace["left"] <= 0:
+                self.c_pace[0].configure(text="0.00 hrs")
+                self.c_pace[1].configure(text="target reached" if pace["target"] > 0 else "no target")
+            else:
+                self.c_pace[0].configure(text="%.2f hrs" % (pace["per_day"] / 60))
+                self.c_pace[1].configure(text="over the %d %s%s left" % (
+                    pace["days"], "working day" if pace["working"] else "day", "" if pace["days"] == 1 else "s"))
 
         tree = self.period_tree
         tree.delete(*tree.get_children())
-        for e in entries:
+        for i, e in enumerate(entries):
             m = e.get("individuals", 0) / 1000.0 * rate
-            tree.insert("", "end", values=(e.get("title"), "{:,}".format(e.get("individuals", 0)),
-                                           (e.get("done_at") or "")[:10], "%.1f" % m, "%.2f" % (m / 60), "done"))
+            tree.insert("", "end", tags=("stripe",) if i % 2 else (), values=(
+                e.get("title"), "{:,}".format(e.get("individuals", 0)),
+                (e.get("done_at") or "")[:10], "%.1f" % m, "%.2f" % (m / 60), "done"))
         if current:
             for e in self.log.values():
                 if e.get("currently_working_on") and not e.get("done_at"):
@@ -861,27 +1201,23 @@ class App(tk.Tk):
                         e.get("title"), "{:,}".format(e.get("individuals", 0)), "",
                         "%.1f" % m, "%.2f" % (m / 60), "in progress"))
 
-    def draw_progress(self):
-        bar = self.progress
-        bar.delete("all")
-        width, height = bar.winfo_width(), bar.winfo_height()
-        green, blue = self.progress_parts
-        split = int(round(width * green))
-        if split > 0:
-            bar.create_rectangle(0, 0, split, height, fill=GREEN, width=0)
-        if blue > 0:
-            bar.create_rectangle(split, 0, width, height, fill=BLUE, width=0)
-
     def show_all(self):
         tree = self.all_tree
         tree.delete(*tree.get_children())
+        wanted = self.find_var.get().strip().lower()
         rows = sorted(self.log.values(), key=lambda e: (e.get("done_at") or "9999"), reverse=True)
-        for e in rows:
+        shown = [e for e in rows if wanted in str(e.get("title", "")).lower()] if wanted else rows
+        for i, e in enumerate(shown):
             status = "working on it" if e.get("currently_working_on") else (e.get("status") or "")
-            tree.insert("", "end", values=(e.get("title"), "{:,}".format(e.get("individuals", 0)), status,
-                                           (e.get("done_at") or "")[:10], e.get("last_checked", "")))
-        total = sum(e.get("individuals", 0) for e in rows)
-        self.all_total.configure(text="{} books, {:,} individuals in total".format(len(rows), total))
+            tree.insert("", "end", tags=("stripe",) if i % 2 else (), values=(
+                e.get("title"), "{:,}".format(e.get("individuals", 0)), status,
+                (e.get("done_at") or "")[:10], e.get("last_checked", "")))
+        total = sum(e.get("individuals", 0) for e in shown)
+        if wanted:
+            text = "{} of {} books match, {:,} individuals".format(len(shown), len(rows), total)
+        else:
+            text = "{} books, {:,} individuals in total".format(len(rows), total)
+        self.all_total.configure(text=text)
 
 
 def main():
@@ -889,7 +1225,18 @@ def main():
     lock = core.single_instance()
     if lock is False:
         return   # already running; it has been asked to show its window
-    App(lock).mainloop()
+    app = App(lock)
+    try:
+        app.mainloop()
+    finally:
+        # However the window ended, take the icon down with it, so no unseen
+        # copy is left behind holding the "already running" lock.
+        tray, app.tray = app.tray, None
+        if tray:
+            try:
+                tray.stop()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":
