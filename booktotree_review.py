@@ -303,6 +303,7 @@ class Seen:
         self.book_id = None
         self.bucket = None       # {"book", "key", "token", "role", "at"}
         self.pages = []          # [(book, page number, when)] most recent last
+        self.sent = {}           # {"book::bucket key" or "book::page": seconds the site sent with its reviewed mark}
 
     def note_request(self, method, path, headers):
         split = urllib.parse.urlsplit(path)
@@ -331,6 +332,36 @@ class Seen:
                 if key is not None:
                     return {"book": book, "key": key, "token": self.token, "role": self.role}
         return None
+
+    def note_mark(self, method, path, body):
+        """The site marked a bucket or a page reviewed, or took the mark back,
+        and the server accepted it. Keep the time the site sent with the mark
+        (its own measurement) so the panel can show that it has gone. This
+        only reads the request: it went to the site exactly as it was."""
+        if method not in ("POST", "DELETE"):
+            return
+        split = urllib.parse.urlsplit(path)
+        m = re.match(r"/api/books/([^/]+)/(?:buckets/reviewed|pages/(\d+)/reviewed)$", split.path)
+        if not m:
+            return
+        name = m.group(2) or urllib.parse.parse_qs(split.query, keep_blank_values=True).get("key", [None])[0]
+        if name is None:
+            return
+        item = "%s::%s" % (urllib.parse.unquote(m.group(1)), name)      # the site's own name for it
+        seconds = None
+        if method == "POST" and body:
+            try:
+                seconds = json.loads(body)["evidence"]["dwellSeconds"]
+            except (ValueError, KeyError, TypeError):
+                pass
+            if isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+                seconds = None
+        with _lock:
+            self.sent.pop(item, None)
+            if method == "POST":
+                self.sent[item] = seconds
+                while len(self.sent) > 300:
+                    self.sent.pop(next(iter(self.sent)))
 
     def note_bucket(self, opened):
         with _lock:
@@ -1397,6 +1428,24 @@ def past_answers(book, key, limit=5):
     return out[-limit:][::-1]
 
 
+def recent_answers(limit=60):
+    """The latest answers about any bucket, newest first: the place to read an
+    instruction again after moving on to another bucket."""
+    out = []
+    try:
+        with open(HISTORY_JSONL, encoding="utf-8") as f:
+            for line in f:
+                try:
+                    entry = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(entry, dict) and entry.get("answer"):
+                    out.append({k: entry.get(k) for k in ("at", "book", "key", "name", "question", "pages", "answer")})
+    except OSError:
+        pass
+    return out[-limit:][::-1]
+
+
 # ------------------------------------------------------------- the server
 HOP_BY_HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te", "trailers",
               "transfer-encoding", "upgrade", "proxy-connection"}
@@ -1425,7 +1474,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if host not in ("127.0.0.1:%d" % port, "localhost:%d" % port):
             self.close_connection = True
             return self._plain(403, "This address is not allowed.")
+        # The same site under the name "localhost" is the second, look-up window.
+        # To the browser it is a different address, so it is a page of its own
+        # with its own sign-in, and nothing done there is taken for the bucket
+        # the panel is following.
+        self.lookup = host.startswith("localhost:")
         if self.path == "/_assistant" or self.path.startswith("/_assistant/") or self.path.startswith("/_assistant?"):
+            if self.lookup:
+                return self._plain(404, "The Claude panel is in the main window only.")
             return self._local()
         return self._forward()
 
@@ -1541,7 +1597,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                   "seq": bucket["seq"]} if bucket else None,
                        "viewed": SEEN.pages_since(bucket["book"], bucket["at"]) if bucket else [],
                        "chat": {"id": chat.id, "rev": chat.rev, "status": chat.status} if chat else None,
-                       "claude": bool(find_claude()), "maxPages": MAX_PAGES}
+                       "claude": bool(find_claude()), "maxPages": MAX_PAGES, "sent": dict(SEEN.sent)}
             return out
         if get and path == "/bucket":
             bucket = SEEN.open_bucket()
@@ -1550,6 +1606,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             summary = bucket_summary(bucket)
             summary["past"] = past_answers(bucket["book"], bucket["key"])
             return {"bucket": summary}
+        if get and path == "/history":
+            with _lock:
+                book = (SEEN.bucket or {}).get("book") or SEEN.book_id
+            return {"answers": recent_answers(), "book": book}
         if get and path == "/chat":
             return {"chat": CHAT.snapshot() if CHAT else None}
         if post and path == "/ask":
@@ -1615,7 +1675,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     # -- everything else goes to the site, untouched
     def _forward(self):
         body = self._body()
-        opened = SEEN.note_request(self.command, self.path, self.headers)
+        opened = None if self.lookup else SEEN.note_request(self.command, self.path, self.headers)
         site = urllib.parse.urlsplit(SITE)
         headers = {}
         for name, value in self.headers.items():
@@ -1643,6 +1703,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             if opened and resp.status in (200, 304):
                 SEEN.note_bucket(opened)
+            if 200 <= resp.status < 300 and not self.lookup:
+                SEEN.note_mark(self.command, self.path, body)
             no_body = self.command == "HEAD" or resp.status in (204, 304) or resp.status < 200
             self.send_response_only(resp.status, resp.reason)
             length = None

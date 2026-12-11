@@ -16,15 +16,19 @@
       <strong>Claude</strong>
       <span id="model-tag" class="tag" title="The model answering. Change it in Settings."></span>
       <span class="spacer"></span>
+      <button id="btn-history" class="icon" title="Earlier answers: everything Claude has told you, newest first, for every bucket">&#x2630;</button>
+      <button id="btn-lookup" class="icon" title="Open a second window of the Review Console to look something up. The bucket here stays open, so the site's timer for it keeps its count. The second window asks you to sign in the first time.">&#x29C9;</button>
       <button id="btn-reload" class="icon" title="Reload the Review Console">&#x21bb;</button>
       <button id="btn-new" class="icon" title="Clear this conversation">&#x2715;</button>
       <button id="btn-settings" class="icon" title="Settings and instructions for Claude">&#x2699;</button>
       <button id="btn-hide" class="icon" title="Hide the panel (Alt+C)">&#x276F;</button>
     </header>
+    <div id="site-timer" hidden title="The site's own timer for the bucket or page that is open, read from the site's page. It runs while this window is visible, is sent to the site only when you mark the bucket or page reviewed, and starts again from zero if the site is reloaded or you leave this review screen."></div>
     <div id="banner" hidden></div>
 
     <section id="view-main">
       <div id="context"><div id="ctx-scroll"></div><div id="ctx-foot"></div></div>
+      <div id="split" title="Drag to give the warnings or the answer more room. Double-click to reset."></div>
       <div id="thread" aria-live="polite"></div>
       <form id="followup" hidden>
         <textarea id="followup-text" rows="2" placeholder="Ask a follow-up…"></textarea>
@@ -33,6 +37,16 @@
           <button id="followup-send" type="submit">Send</button>
         </div>
       </form>
+    </section>
+
+    <section id="view-history" hidden>
+      <div class="history-head">
+        <h2>Earlier answers</h2>
+        <label class="check"><input type="checkbox" id="hist-book" checked> This book only</label>
+        <span class="spacer"></span>
+        <button id="hist-back">Back</button>
+      </div>
+      <div id="hist-list"></div>
     </section>
 
     <section id="view-settings" hidden>

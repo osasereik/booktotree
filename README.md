@@ -190,6 +190,10 @@ two facing pages is sent as two halves so small print stays readable.
   under the answer as "Remembered for this book". Read, correct or delete them
   in the settings.
 - Earlier answers for a bucket are kept and shown when you come back to it.
+- The three-lines button lists **every earlier answer**, newest first, whatever
+  bucket is open now. Use it when an answer told you to go to another bucket,
+  do something there and come back: the instruction is still there to read.
+  "This book only" narrows the list to the book you are in.
 - Away from a bucket (an extraction page, tree review) you can still type a
   question and add page numbers; Claude is sent the text on screen instead.
 - The gear opens the settings: the model, how hard it thinks, and the
@@ -198,6 +202,23 @@ two facing pages is sent as two halves so small print stays readable.
   project) to replace the built-in ones.
 - Drag the bar between the site and the panel to resize it; Alt+C hides and
   shows the panel; the round arrow reloads the site.
+- A line under the panel's title shows **the site's own timer** for the bucket
+  or page that is open, for example "3:12 on this bucket". The site sends
+  that figure only when you mark the bucket reviewed; the line then reads
+  "3:40 sent to the site for this bucket". The panel only reads the timer; it
+  cannot set it. The count starts again from zero if the site is reloaded or
+  you leave the review screen, so when time has been counted and not yet
+  sent, F5, Ctrl+R and the round arrow ask before reloading. Closing the
+  window does not ask.
+- The two-squares button opens **a second window** of the Review Console, for
+  looking something up without leaving the bucket. The first window's page
+  stays as it is, so the site's timer keeps its count; the site may pause it
+  while the first window is completely covered. The second window is a
+  separate address (`localhost` instead of `127.0.0.1`), so it asks you to
+  sign in the first time, and nothing you open there changes what the panel
+  is showing.
+- With an answer on screen, drag the bar between the warnings and the answer
+  to give either more room; double-click it to go back to the automatic size.
 
 ## What it does and does not do
 

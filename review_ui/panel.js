@@ -6,7 +6,7 @@
   const KEY = window.ASSISTANT_KEY;
   const $ = (id) => document.getElementById(id);
   const site = $("site");
-  const LAST_PATH = "b2tReview.lastPath", COLLAPSED = "b2tReview.collapsed";
+  const LAST_PATH = "b2tReview.lastPath", COLLAPSED = "b2tReview.collapsed", CTX_HEIGHT = "b2tReview.contextHeight";
   const SHOWN_CHIPS = 16;
 
   const S = {
@@ -126,7 +126,7 @@
     site.addEventListener("load", () => {
       const doc = siteDoc();
       if (doc && !doc.getElementById("app") && !retried) { retried = true; site.src = "/"; return; }   // a page that is not the console
-      try { site.contentWindow.addEventListener("keydown", onKey); } catch (e) {}
+      try { site.contentWindow.addEventListener("keydown", onKey); site.contentWindow.addEventListener("keydown", onReloadKey, true); } catch (e) {}
       watchWarningClicks();
     });
     site.src = path;
@@ -139,6 +139,77 @@
       try { dark = localStorage.getItem("b2t.reviewTheme.v1") === "dark"; } catch (e) {}
       document.documentElement.dataset.theme = dark ? "dark" : "light";
     }, 1500);
+  }
+
+  // ------------------------------------------------- the site's own timer
+  // The site times each bucket (or page) inside its own page and sends the
+  // figure only when you mark it reviewed; a reload throws it away. The panel
+  // READS that timer, to show it and to ask before a reload. It never sets
+  // it, and nothing here is sent to the site.
+  const TIMER_PARTS = ["focus", "setVisible", "scanShown", "evidence"];
+  function isSiteTimer(x) {
+    return !!x && typeof x === "object" && Object.keys(x).length === TIMER_PARTS.length && TIMER_PARTS.every((k) => typeof x[k] === "function");
+  }
+  // { item: "book::bucket key" or "book::page", seconds } for what is open, or null.
+  function siteTimer() {
+    try {
+      const doc = siteDoc(), root = doc && doc.getElementById("app");
+      const name = root && Object.keys(root).find((k) => k.startsWith("__reactContainer$"));
+      let top = name ? root[name] : null;
+      if (top && top.stateNode && top.stateNode.current) top = top.stateNode.current;
+      let node = top;
+      for (let visited = 0; node && visited < 300000; visited++) {
+        let hook = node.memoizedState;
+        for (let n = 0; hook && typeof hook === "object" && "memoizedState" in hook && n < 500; n++, hook = hook.next) {
+          if (!isSiteTimer(hook.memoizedState)) continue;
+          const effect = hook.next && hook.next.memoizedState;      // the effect that tells the timer what is open
+          const deps = effect && Array.isArray(effect.deps) ? effect.deps : [];
+          if (deps[0] !== hook.memoizedState || typeof deps[1] !== "string") continue;
+          const evidence = hook.memoizedState.evidence(deps[1]);    // the same read the site makes when you mark it
+          if (evidence && typeof evidence.dwellSeconds === "number") return { item: deps[1], seconds: evidence.dwellSeconds };
+        }
+        if (node.child) { node = node.child; continue; }
+        while (node && node !== top && !node.sibling) node = node.return;
+        node = node && node !== top ? node.sibling : null;
+      }
+    } catch (e) {}
+    return null;
+  }
+  function clock(seconds) {
+    const s = Math.max(0, Math.round(seconds)), h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60);
+    return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(s % 60).padStart(2, "0");
+  }
+  function timedThing(item) { return /::\d+$/.test(item) ? "page" : "bucket"; }
+  function wasSent(item) { return !!(S.ctx && S.ctx.sent && Object.prototype.hasOwnProperty.call(S.ctx.sent, item)); }
+  function renderTimer() {
+    const box = $("site-timer"), timer = siteTimer();
+    box.hidden = !timer;
+    if (!timer) return;
+    const thing = timedThing(timer.item), sent = wasSent(timer.item);
+    const figure = sent ? S.ctx.sent[timer.item] : timer.seconds;
+    box.className = sent ? "sent" : "";
+    box.textContent = "";
+    if (sent) box.append("\u23F1 ", figure === null ? "Marked reviewed" : el("b", { text: clock(figure) }), figure === null ? " \u2713" : " sent to the site for this " + thing + " \u2713");
+    else box.append("\u23F1 ", el("b", { text: clock(figure) }), " on this " + thing + " \u00B7 sent to the site when you mark it reviewed");
+  }
+  // Time the site has counted and not been sent: what a reload would lose.
+  function unsentTime() {
+    const timer = siteTimer();
+    return timer && timer.seconds >= 5 && !wasSent(timer.item) ? timer : null;
+  }
+  function okToReload() {
+    const timer = unsentTime();
+    if (!timer) return true;
+    const thing = timedThing(timer.item);
+    return window.confirm("Reload?\n\nThe site has timed " + clock(timer.seconds) + " on this " + thing + " and has not been sent it yet. It is sent only when you mark the " + thing + " reviewed, and a reload starts the count again from zero.");
+  }
+  function onReloadKey(e) {
+    const k = (e.key || "").toLowerCase();
+    if (!(k === "f5" || ((e.ctrlKey || e.metaKey) && !e.altKey && k === "r"))) return;
+    if (!unsentTime()) return;             // nothing to lose: reload as usual
+    e.preventDefault(); e.stopPropagation();
+    if (e.repeat) return;
+    if (okToReload()) location.reload();
   }
 
   // ------------------------------------------- warnings clicked on the site
@@ -469,6 +540,43 @@
     });
   }
 
+  // ---------------------------------------------------- earlier answers
+  // Every answer is kept. This lists them newest first, whatever bucket is
+  // open now, so an instruction can be read again after moving on.
+  function showView(name) {
+    ["main", "settings", "history"].forEach((v) => { $("view-" + v).hidden = v !== name; });
+  }
+  function firstLine(text) {
+    const line = String(text || "").split("\n").map((l) => l.replace(/[*_#>`]/g, "").trim()).find(Boolean) || "";
+    return line.length > 140 ? line.slice(0, 139) + "\u2026" : line;
+  }
+  function renderHistory() {
+    const box = $("hist-list"), h = S.history;
+    box.textContent = "";
+    if (!h) return;
+    const only = $("hist-book").checked && h.book;
+    const list = h.answers.filter((a) => !only || a.book === h.book);
+    if (!list.length) { box.append(el("div", { class: "hist-empty", text: only && h.answers.length ? "No answers for this book yet. Untick \u201CThis book only\u201D to see the others." : "No answers yet. They appear here as Claude gives them." })); return; }
+    list.forEach((a, i) => {
+      const copy = el("button", { class: "link", text: "Copy", onclick: () => { navigator.clipboard.writeText(a.answer).then(() => { copy.textContent = "Copied"; setTimeout(() => { copy.textContent = "Copy"; }, 1200); }); } });
+      box.append(el("details", { class: "hist-item", open: i === 0 }, [
+        el("summary", null, [
+          el("b", { text: a.name || a.key || "Bucket" }),
+          el("span", { class: "hist-when", text: [a.at, a.pages && a.pages.length ? "pages " + a.pages.join(", ") : "", a.question].filter(Boolean).join(" \u00B7 ") }),
+          el("span", { class: "hist-first", text: firstLine(a.answer) }),
+        ]),
+        el("div", { class: "answer", html: markdown(a.answer) }),
+        el("div", { class: "meta" }, [copy]),
+      ]));
+    });
+  }
+  async function openHistory() {
+    showView("history");
+    try { S.history = await api("/history"); } catch (e) { S.history = { answers: [], book: null }; }
+    renderHistory();
+    $("hist-list").scrollTop = 0;
+  }
+
   // --------------------------------------------------------- the settings
   async function openSettings() {
     const reply = await api("/settings");
@@ -483,7 +591,7 @@
     $("set-note").textContent = reply.isDefault ? "These are the built-in instructions." : "These are your own instructions.";
     showNotes(reply.notes);
     showScans(reply.scans);
-    $("view-main").hidden = true; $("view-settings").hidden = false;
+    showView("settings");
   }
   function showScans(scans) {
     const pages = scans ? scans.pages : 0;
@@ -514,7 +622,7 @@
     $("set-note").textContent = "Saved. " + (reply.isDefault ? "Using the built-in instructions." : "Using your own instructions.") + " It applies from the next question.";
     $("model-tag").textContent = modelName();
   }
-  function closeSettings() { $("view-settings").hidden = true; $("view-main").hidden = false; }
+  function closeSettings() { showView("main"); }
 
   // ------------------------------------------------------- panel chrome
   function setCollapsed(on) {
@@ -527,6 +635,39 @@
     $("panel").style.flexBasis = width + "px"; $("panel").style.width = width + "px";
     return width;
   }
+  // The bar between the warnings and Claude's answer: drag it to share the height.
+  function setContextHeight(px) {
+    const box = $("context");
+    if (!px) { box.classList.remove("sized"); box.style.removeProperty("--ctx-h"); return 0; }
+    const height = Math.max(90, Math.min($("view-main").clientHeight - 150, Math.round(px)));
+    box.style.setProperty("--ctx-h", height + "px"); box.classList.add("sized");
+    return height;
+  }
+  function wireSplit() {
+    const split = $("split");
+    const keep = (height) => { try { if (height) localStorage.setItem(CTX_HEIGHT, String(height)); else localStorage.removeItem(CTX_HEIGHT); } catch (e) {} };
+    try { setContextHeight(parseInt(localStorage.getItem(CTX_HEIGHT), 10) || 0); } catch (e) {}
+    split.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      document.body.classList.add("dragging-y"); $("drag-cover").hidden = false;
+      const at = (ev) => ev.clientY - $("context").getBoundingClientRect().top;
+      const move = (ev) => setContextHeight(at(ev));
+      const up = (ev) => {
+        document.removeEventListener("pointermove", move); document.removeEventListener("pointerup", up);
+        document.body.classList.remove("dragging-y"); $("drag-cover").hidden = true;
+        keep(setContextHeight(at(ev)));
+      };
+      document.addEventListener("pointermove", move); document.addEventListener("pointerup", up);
+    });
+    split.addEventListener("dblclick", () => keep(setContextHeight(0)));
+  }
+  // A second window of the site, for looking something up without leaving the
+  // bucket: this window's page stays as it is, so the site's timer keeps its count.
+  function openLookup() {
+    let path = "/";
+    try { const where = site.contentWindow.location; if (where.origin === location.origin && !where.pathname.startsWith("/_assistant")) path = where.pathname + where.search; } catch (e) {}
+    window.open("http://localhost:" + location.port + path, "b2tLookup", "popup,width=1200,height=900");
+  }
   function onKey(e) {
     if (!e.altKey || e.ctrlKey || e.metaKey) return;
     const k = (e.key || "").toLowerCase();
@@ -536,7 +677,12 @@
   function wire() {
     $("btn-hide").onclick = () => setCollapsed(true);
     $("reopen").onclick = () => setCollapsed(false);
-    $("btn-reload").onclick = () => { try { site.contentWindow.location.reload(); } catch (e) { site.src = "/"; } };
+    $("btn-lookup").onclick = openLookup;
+    $("btn-history").onclick = () => ($("view-history").hidden ? openHistory() : showView("main"));
+    $("hist-back").onclick = () => showView("main");
+    $("hist-book").onchange = renderHistory;
+    wireSplit();
+    $("btn-reload").onclick = () => { if (!okToReload()) return; try { site.contentWindow.location.reload(); } catch (e) { site.src = "/"; } };
     $("btn-new").onclick = async () => { await api("/clear", {}); S.chatSig = "x"; setChat(null); S.expanded = true; renderContext(); };
     $("btn-settings").onclick = () => ($("view-settings").hidden ? openSettings() : closeSettings());
     $("set-back").onclick = closeSettings;
@@ -557,6 +703,8 @@
     $("followup-pages").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); $("followup").requestSubmit(); } });
     $("followup-text").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); $("followup").requestSubmit(); } });
     document.addEventListener("keydown", onKey);
+    document.addEventListener("keydown", onReloadKey, true);
+    setInterval(renderTimer, 1000);
     const grip = $("grip");
     grip.addEventListener("pointerdown", (e) => {
       e.preventDefault();
@@ -614,6 +762,7 @@
     startSite();
     renderContext();
     if (location.hash === "#settings") openSettings();
+    if (location.hash === "#history") openHistory();
     tick();
   }
   start();
