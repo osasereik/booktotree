@@ -26,6 +26,7 @@ double-page scans so the print stays readable.
 import base64
 import concurrent.futures
 import hashlib
+import html
 import http.client
 import http.server
 import io
@@ -86,6 +87,7 @@ SCAN_HOSTS = (".amazonaws.com",)
 SCAN_KEEP_DAYS = 30                 # a saved page scan not used for this long is deleted
 SCAN_KEEP_BYTES = 2 * 1024 ** 3     # past this much, the scans used longest ago go first
 NOTES_HEADING = "Notes for this book"
+WRONG_HEADING = "Wrong reviewer answers"
 NOTES_PER_ANSWER = 4     # notes kept from one answer
 NOTES_KEPT = 600         # notes kept for one book
 NOTES_SENT = 9000        # characters of notes sent with a question
@@ -457,14 +459,49 @@ def q(text):
     return urllib.parse.quote(str(text), safe="")
 
 
-def book_title(book, token, role):
+def book_record(book, token, role):
+    """The site's own record of the book: its title and who reviewed it."""
     def load():
         data = site_get("/api/books/" + q(book), token, role)
-        return (data or {}).get("title") or book
+        return data if isinstance(data, dict) else {}
     try:
-        return cached(("title", book), 600, load)
+        return cached(("book", book), 600, load)
     except SiteError:
-        return book
+        return {}
+
+
+def book_title(book, token, role):
+    return book_record(book, token, role).get("title") or book
+
+
+def reviewer_answers(report, record, role):
+    """{warning key: {"by", "at"}} for the warnings the book's earlier
+    reviewer answered with the OK button ("This is correct"). Those answers
+    are what a lead is there to check. The site lists them for a lead as
+    "Reviewer's answers"; each answered warning also carries who answered."""
+    out = {}
+    record = record or {}
+    first = str(record.get("reviewerName") or "")
+    for a in report.get("reviewerAnswers") or []:
+        if isinstance(a, dict) and a.get("key") and a.get("answer") != "notOk" and not a.get("link"):
+            out[a["key"]] = {"by": str(a.get("byName") or a.get("by") or first), "at": str(a.get("at") or "")}
+    if role == "lead":
+        lock = record.get("lock") if isinstance(record.get("lock"), dict) else {}
+        mine = {record.get("leadReviewerId"), record.get("leadReviewerName")}
+        if lock.get("heldByRole") == "lead":
+            mine |= {lock.get("heldById"), lock.get("heldByName")}
+        mine -= {None, ""}
+        checked = report.get("checked") if isinstance(report.get("checked"), dict) else {}
+        for key, mark in checked.items():
+            if key in out or not mark:
+                continue
+            mark = mark if isinstance(mark, dict) else {}
+            if mark.get("kind") == "notOk" or mark.get("link"):
+                continue                   # "Not ok, publish anyway" is not a claim that it is correct
+            if {mark.get("by"), mark.get("byName")} & mine:
+                continue                   # the lead's own answer
+            out[key] = {"by": str(mark.get("byName") or mark.get("by") or first), "at": str(mark.get("at") or "")}
+    return out
 
 
 def bucket_detail(book, key, token, role):
@@ -484,8 +521,11 @@ def tree_check(book, token, role, fresh=False):
         return {}
 
 
-def bucket_findings(detail, report):
-    """The warnings that touch this bucket, open ones first."""
+def bucket_findings(detail, report, earlier=None):
+    """The warnings that touch this bucket: open ones first, then the ones
+    the earlier reviewer answered with the OK button (`earlier`, from
+    reviewer_answers), then the rest."""
+    earlier = earlier or {}
     key = detail.get("key")
     ids = {r.get("id") for r in detail.get("records") or []}
     people = report.get("people") or {}
@@ -512,10 +552,14 @@ def bucket_findings(detail, report):
                 "columns": f.get("columns") or [],
                 "modelReading": f.get("modelReading"),
                 "marked": bool(mark),
+                "reviewer": f.get("key") in earlier,
+                "answeredBy": (earlier.get(f.get("key")) or {}).get("by") or "",
+                "answeredAt": (earlier.get(f.get("key")) or {}).get("at") or "",
                 "direct": direct,
                 "informational": check.get("blocks") is False,
             })
-    out.sort(key=lambda f: (f["marked"], f["informational"], not f["direct"]))
+    out.sort(key=lambda f: (0 if not f["marked"] else 1 if f["reviewer"] else 2, f["informational"],
+                            not f["direct"]))
     return out
 
 
@@ -541,14 +585,16 @@ def bucket_summary(opened):
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         report = pool.submit(tree_check, book, token, role)
         detail = bucket_detail(book, key, token, role)
-        findings = bucket_findings(detail, report.result())
+        report = report.result()
+        findings = bucket_findings(detail, report, reviewer_answers(report, book_record(book, token, role), role))
     pages = sorted({r.get("page") for r in detail.get("records") or [] if isinstance(r.get("page"), int)})
     return {
         "book": book, "bookTitle": book_title(book, token, role), "key": key,
         "name": detail.get("name") or key, "count": detail.get("count") or len(detail.get("records") or []),
         "groups": len(detail.get("groups") or []), "pages": pages,
         "viewed": SEEN.pages_since(book, opened.get("at") or 0),
-        "findings": [dict({k: f[k] for k in ("key", "title", "text", "pages", "marked", "direct", "informational")},
+        "findings": [dict({k: f[k] for k in ("key", "title", "text", "pages", "marked", "direct", "informational",
+                                              "reviewer", "answeredBy", "okLabel")},
                           morePages=finding_pages(f, pages)[len(f["pages"]):])
                      for f in findings],
         "at": opened.get("at"),
@@ -795,7 +841,11 @@ def describe_bucket(summary, detail, findings, chosen, pages_sent, selection, qu
                     for p in f["people"][:12]))
             if f["modelReading"]:
                 lines.append("   An earlier machine reading: %s" % json.dumps(f["modelReading"], ensure_ascii=False))
-            if f["marked"]:
+            if f.get("reviewer"):
+                lines.append("   ANSWERED BY THE EARLIER REVIEWER%s with the OK button, \"%s\". Check that answer "
+                             "against the scans." % (" (%s)" % f["answeredBy"] if f.get("answeredBy") else "",
+                                                     f["okLabel"] or "This is correct"))
+            elif f["marked"]:
                 lines.append("   Already answered by a reviewer.")
             elif not f["informational"]:
                 lines.append("   Its OK button reads \"%s\"; \"Not ok, publish anyway\" is the other answer."
@@ -809,6 +859,11 @@ def describe_bucket(summary, detail, findings, chosen, pages_sent, selection, qu
         lines.append("Other open warnings on this bucket (not ticked, for context): " + " | ".join(
             "[%s] %s" % (f["title"], f["text"]) for f in others[:8]))
         lines.append("")
+    answered = [f for f in findings if f.get("reviewer") and f["key"] not in chosen]
+    if answered:
+        lines.append("Warnings here that the earlier reviewer answered with the OK button (not ticked, for context): "
+                     + " | ".join("[%s] %s" % (f["title"], f["text"]) for f in answered[:8]))
+        lines.append("")
     if inferred:
         lines.append("Parents the tree INFERRED for people here (no record states them; \"Not their parent\" "
                      "removes one): " + "; ".join(
@@ -819,6 +874,9 @@ def describe_bucket(summary, detail, findings, chosen, pages_sent, selection, qu
     if selection:
         lines += ["", "The reviewer highlighted this on screen: \"%s\"" % selection.strip()[:2000]]
     lines += ["", notes_text(notes)]
+    to_check = [i for i, f in enumerate(picked, 1) if f.get("reviewer")]
+    if to_check:
+        lines += ["", wrong_text(to_check)]
     if not question.strip() and len(picked) == 1:
         question = ("I clicked this warning. Read the scans and tell me what to do about it, and whether the "
                     "groups in this bucket are right.")
@@ -826,6 +884,26 @@ def describe_bucket(summary, detail, findings, chosen, pages_sent, selection, qu
         "Check this bucket against the scans. Are the groups right, and what should I do about %s?"
         % ("each warning" if picked else "it")))]
     return "\n".join(lines)
+
+
+def wrong_text(numbers):
+    """Asks for the earlier reviewer's answers to be checked, and for the ones
+    the scans show to be wrong in a form the app can keep."""
+    which = ("Warning %d" % numbers[0] if len(numbers) == 1
+             else "Warnings %s" % ", ".join(str(n) for n in numbers))
+    return ("CHECKING THE EARLIER REVIEWER: %s above already %s the earlier reviewer's answer, given with the OK "
+            "button. Say in your answer whether the scans bear each such answer out. If a scan you were sent shows "
+            "that one is wrong (the page does not print what the tree shows, it cannot be true, or the button's "
+            "label records the wrong reading), end your answer, this one or a later one in this conversation, with a "
+            "section headed exactly \"%s\", one bullet for each wrong answer, in exactly this form:\n"
+            "- warning N | page P | why\n"
+            "N is the warning's number in the list above. P is the number of the scan that shows it (two numbers at "
+            "most, with a comma between, from the scans you were sent). \"why\" is one to three plain sentences "
+            "written for the reviewer who gave the answer: what the page prints, quoted, and why that makes the "
+            "answer wrong. The app keeps each bullet with a copy of that scan. Only what a scan shows: leave an "
+            "answer out when you are unsure or the page that would show it was not sent, and leave the whole "
+            "section out when the answers hold. Put this section before any \"%s\" section."
+            % (which, "carries" if len(numbers) == 1 else "carry", WRONG_HEADING, NOTES_HEADING))
 
 
 def pages_line(pages_sent):
@@ -969,6 +1047,7 @@ class Chat:
         self.stderr_tail = []
         self.sent_pages = []       # every page scan sent in this conversation
         self.finding_keys = []     # the warnings the first question was about
+        self.asked = []            # those warnings in full, in the order the question numbered them
         self.auto_rounds = 0       # times Claude fetched pages on its own
         self.engine = "claude"     # which assistant answers: claude | gemini
         self.name = "Claude"
@@ -1189,6 +1268,10 @@ class Chat:
                 answer["done"] = True
                 answer["seconds"] = round((event.get("duration_ms") or 0) / 1000.0, 1)
                 answer["text"], asked_for = take_need_pages(answer["text"])
+                answer["text"], flagged = split_wrong(answer["text"])
+                kept = save_wrong(self, flagged)
+                if kept:
+                    answer["wrong"] = kept
                 if self.book:
                     answer["text"], notes = split_notes(answer["text"])
                     kept = add_notes(self.book, notes)
@@ -1254,7 +1337,8 @@ class Chat:
                 self._touch(stage="Reading the bucket")
                 detail = bucket_detail(book, opened["key"], token, role)
                 report = tree_check(book, token, role, fresh=True)
-                findings = bucket_findings(detail, report)
+                findings = bucket_findings(detail, report,
+                                           reviewer_answers(report, book_record(book, token, role), role))
                 inferred = inferred_parents(detail, report)
                 summary = {"bookTitle": book_title(book, token, role), "key": opened["key"],
                            "name": detail.get("name") or opened["key"],
@@ -1265,6 +1349,7 @@ class Chat:
             chosen = set(request.get("findings") or [])
             self.sent_pages = list(pages)
             self.finding_keys = [f["key"] for f in findings if f["key"] in chosen]
+            self.asked = [f for f in findings if f["key"] in chosen]
             if opened:
                 text = describe_bucket(summary, detail, findings, chosen, pages, selection, question,
                                        inferred, notes_for(book, detail))
@@ -1519,6 +1604,38 @@ def split_notes(answer):
     return answer[:found.start()].rstrip(), notes[:NOTES_PER_ANSWER]
 
 
+WRONG_HEAD = re.compile(r"(?i)^[ \t]*(?:#{1,6}[ \t]*)?[*_]{0,2}%s[*_]{0,2}[ \t]*:?[ \t]*[*_]{0,2}[ \t]*$"
+                        % re.escape(WRONG_HEADING))
+WRONG_LINE = re.compile(r"(?i)^\s*(?:[-*\u2022]|\d+[.)])?\s*[*_]{0,2}warning\s*#?\s*(\d+)[*_]{0,2}\s*\|\s*[*_]{0,2}"
+                        r"(?:scans?|pages?|p\.)?\s*([0-9][0-9,;&\s]*?(?:and\s+\d+)?)[*_]{0,2}\s*\|\s*(.+?)\s*$")
+
+
+def split_wrong(answer):
+    """(the answer without its "Wrong reviewer answers" section,
+    [(warning number, [page numbers], why)])."""
+    lines = (answer or "").split("\n")
+    start = next((i for i, line in enumerate(lines) if WRONG_HEAD.match(line)), None)
+    if start is None:
+        return answer, []
+    found, end = [], start + 1
+    while end < len(lines):
+        line = lines[end]
+        hit = WRONG_LINE.match(line)
+        if hit:
+            pages = []
+            for n in re.findall(r"\d+", hit.group(2)):
+                if 0 < int(n) < 100000 and int(n) not in pages:
+                    pages.append(int(n))
+            found.append([int(hit.group(1)), pages, hit.group(3).replace("**", "").strip()])
+        elif line.strip() and found and not re.match(r"\s*(?:#|[-*\u2022]\s|\d+[.)]\s|\*\*|NEED\b)", line):
+            found[-1][2] += " " + line.strip()      # a reason that ran on to the next line
+        elif line.strip():
+            break
+        end += 1
+    text = "\n".join(lines[:start] + lines[end:])
+    return re.sub(r"\n{3,}", "\n\n", text).strip("\n"), [(n, pages, why[:1500]) for n, pages, why in found if why]
+
+
 def take_need_pages(answer):
     """(the answer without its "NEED PAGES:" line, [the page numbers asked for])."""
     pages = []
@@ -1571,6 +1688,160 @@ def notes_text(notes):
                  "notes above. Leave the section out when there is nothing new."
                  % (NOTES_HEADING, NOTES_PER_ANSWER))
     return "\n".join(lines)
+
+
+# ------------------------------------- the earlier reviewer's wrong answers
+# A lead checks what the first reviewer answered. When the assistant reads a
+# page and finds that a warning answered "This is correct" is not correct, the
+# reason is kept with a copy of that page's scan, one folder per book, and a
+# page (report.html) that shows them together.
+def wrong_dir():
+    return os.path.join(DATA_DIR, "wrong_answers")
+
+
+def wrong_folder(book):
+    return os.path.join(wrong_dir(), "%s-%s" % (re.sub(r"[^A-Za-z0-9_.-]", "_", book)[:60],
+                                                hashlib.sha256(book.encode("utf-8")).hexdigest()[:10]))
+
+
+def read_wrong(book):
+    if not book:
+        return []
+    return [c for c in _read_json(os.path.join(wrong_folder(book), "cases.json"), []) if isinstance(c, dict)]
+
+
+def _write_wrong(book, cases):
+    """Save the book's cases, drop page copies no case uses, and rewrite the report."""
+    folder = wrong_folder(book)
+    used = {name for c in cases for name in c.get("images") or []}
+    try:
+        for name in os.listdir(folder):
+            if name.startswith("page-") and name not in used:
+                _remove(os.path.join(folder, name))
+    except OSError:
+        pass
+    if not cases:
+        for name in ("cases.json", "report.html"):
+            _remove(os.path.join(folder, name))
+        try:
+            os.rmdir(folder)
+        except OSError:
+            pass
+        return
+    _write_text(os.path.join(folder, "cases.json"), json.dumps(cases, ensure_ascii=False, indent=1))
+    _write_text(os.path.join(folder, "report.html"), wrong_report(cases))
+
+
+def save_wrong(chat, flagged):
+    """Keep what the assistant found wrong among the earlier reviewer's
+    answers. Only a warning that reviewer answered with the OK button counts,
+    and only a page that was sent in this conversation is copied."""
+    if not (flagged and chat.book and chat.about and chat.asked):
+        return []
+    book, folder, kept = chat.book, wrong_folder(chat.book), []
+    with _lock:
+        cases = read_wrong(book)
+        for number, pages, why in flagged:
+            if not 1 <= number <= len(chat.asked):
+                continue
+            f = chat.asked[number - 1]
+            if not f.get("reviewer"):
+                continue
+            pages = ([p for p in pages if p in chat.sent_pages] or [p for p in f["pages"] if p in chat.sent_pages])[:2]
+            images = []
+            for page in pages:
+                try:
+                    with open(scan_path(book, page), "rb") as scan:
+                        data = scan.read()
+                    if not is_image(data):
+                        continue
+                    name = "page-%d.%s" % (page, {"image/png": "png", "image/webp": "webp",
+                                                  "image/gif": "gif"}.get(media_type(data), "jpg"))
+                    os.makedirs(folder, exist_ok=True)
+                    with open(os.path.join(folder, name), "wb") as copy:
+                        copy.write(data)
+                    images.append(name)
+                except OSError as e:
+                    log("could not copy the scan of page %d: %s" % (page, e))
+            case = {"id": hashlib.sha256(str(f["key"]).encode("utf-8")).hexdigest()[:12],
+                    "at": time.strftime("%Y-%m-%d %H:%M"), "book": book,
+                    "bookTitle": chat.about.get("bookTitle") or book, "bucket": chat.about["key"],
+                    "bucketName": chat.about["name"], "finding": f["key"], "title": f["title"], "text": f["text"],
+                    "answer": f["okLabel"] or "This is correct", "by": f.get("answeredBy") or "",
+                    "answeredAt": f.get("answeredAt") or "", "pages": pages, "images": images, "why": why,
+                    "assistant": chat.name, "model": chat.model or ""}
+            cases = [c for c in cases if c.get("id") != case["id"]] + [case]
+            kept.append({k: case[k] for k in ("id", "title", "by", "pages", "why", "answer")})
+        if kept:
+            try:
+                _write_wrong(book, cases)
+            except OSError as e:
+                log("could not save the wrong answers: %s" % e)
+                return []
+    return kept
+
+
+def remove_wrong(book, case_id):
+    with _lock:
+        cases = read_wrong(book)
+        left = [c for c in cases if c.get("id") != case_id]
+        if len(left) != len(cases):
+            _write_wrong(book, left)
+    return left
+
+
+def wrong_report(cases):
+    """One page, readable without the app: each wrong answer, the reason, the scan."""
+    e = lambda value: html.escape(str(value or ""))
+    title = cases[-1].get("bookTitle") or cases[-1].get("book") or ""
+    parts = ["""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reviewer answers the pages do not bear out</title>
+<style>
+body{font:15px/1.5 Segoe UI,Arial,sans-serif;color:#1f1d1a;max-width:980px;margin:24px auto;padding:0 20px}
+h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:0 0 6px}
+.sub{color:#5d574e;margin:0 0 6px}.case{border-top:2px solid #d9d3c7;padding:18px 0 8px}
+.warn{background:#f6f3ec;border-left:4px solid #b8860b;padding:8px 12px;margin:8px 0}
+.why{background:#fdf1ee;border-left:4px solid #b0482d;padding:8px 12px;margin:8px 0}
+.label{font-size:12px;letter-spacing:.05em;text-transform:uppercase;color:#5d574e;display:block}
+figure{margin:12px 0}img{max-width:100%;border:1px solid #d9d3c7}figcaption{font-size:13px;color:#5d574e}
+.small{font-size:12.5px;color:#5d574e}
+@media print{.case{break-inside:avoid-page}.case+.case{break-before:page}}
+</style></head><body>
+"""]
+    parts.append("<h1>Reviewer answers the pages do not bear out</h1>\n<p class=\"sub\">%s</p>\n" % e(title))
+    parts.append("<p class=\"small\">%d %s. Each was found by an AI assistant reading the page scan shown with it. "
+                 "Read the page yourself before passing one on.</p>\n"
+                 % (len(cases), "answer" if len(cases) == 1 else "answers"))
+    for c in reversed(cases):
+        who = c.get("by") or "the earlier reviewer"
+        when = (" on %s" % c["answeredAt"][:10]) if c.get("answeredAt") else ""
+        parts.append("<section class=\"case\">\n<h2>%s</h2>\n" % e(c.get("bucketName") or c.get("bucket")))
+        parts.append("<div class=\"warn\"><span class=\"label\">The warning: %s</span>%s</div>\n"
+                     % (e(c.get("title")), e(c.get("text"))))
+        parts.append("<p>Answered <b>&ldquo;%s&rdquo;</b> by <b>%s</b>%s.</p>\n" % (e(c.get("answer")), e(who), e(when)))
+        parts.append("<div class=\"why\"><span class=\"label\">Why that answer is not correct</span>%s</div>\n"
+                     % e(c.get("why")))
+        for name in c.get("images") or []:
+            page = re.sub(r"\D", "", name)
+            parts.append("<figure><img src=\"%s\" alt=\"Scan of page %s\"><figcaption>Scan of page %s"
+                         "</figcaption></figure>\n" % (e(name), e(page), e(page)))
+        if not c.get("images"):
+            parts.append("<p class=\"small\">No page scan was saved with this one%s.</p>\n"
+                         % (" (see page %s)" % ", ".join(str(p) for p in c["pages"]) if c.get("pages") else ""))
+        parts.append("<p class=\"small\">Recorded %s with %s%s.</p>\n</section>\n"
+                     % (e(c.get("at")), e(c.get("assistant") or "the assistant"),
+                        " (%s)" % e(c["model"]) if c.get("model") else ""))
+    parts.append("</body></html>\n")
+    return "".join(parts)
+
+
+def open_path(path):
+    """Show a file or folder of the app's own with the computer's usual program."""
+    if hasattr(os, "startfile"):
+        os.startfile(path)
+    else:
+        webbrowser.open("file://" + urllib.request.pathname2url(os.path.abspath(path)))
 
 
 # ----------------------------------------------------------- past answers
@@ -1797,6 +2068,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             with _lock:
                 book = (SEEN.bucket or {}).get("book") or SEEN.book_id
             return {"answers": recent_answers(), "book": book}
+        if path == "/wrong" and (get or post):
+            with _lock:
+                book = (SEEN.bucket or {}).get("book") or SEEN.book_id or (CHAT.book if CHAT else None)
+            if post and isinstance(data.get("book"), str) and data["book"]:
+                book = data["book"]
+                if isinstance(data.get("remove"), str):
+                    remove_wrong(book, data["remove"])
+                if data.get("open") in ("report", "folder") and read_wrong(book):
+                    folder = wrong_folder(book)
+                    open_path(os.path.join(folder, "report.html") if data["open"] == "report" else folder)
+            cases = read_wrong(book)[::-1] if book else []
+            return {"book": book, "cases": cases, "folder": wrong_folder(book) if cases else ""}
         if get and path == "/chat":
             return {"chat": CHAT.snapshot() if CHAT else None}
         if post and path == "/ask":

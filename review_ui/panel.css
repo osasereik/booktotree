@@ -47,11 +47,18 @@ button.link { border: 0; background: none; padding: 0; color: var(--accent); tex
 #site-timer.sent b { color: inherit; }
 #banner { padding: 8px 12px; background: var(--bad-soft); color: var(--bad); border-bottom: 1px solid var(--line); }
 
-#view-main, #view-settings, #view-history { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+#view-main, #view-settings, #view-history, #view-wrong { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .history-head { display: flex; align-items: center; gap: 12px; padding: 10px 12px 8px; border-bottom: 1px solid var(--line); }
 .history-head h2 { font-size: 13px; margin: 0; text-transform: uppercase; letter-spacing: .05em; color: var(--muted); }
 .history-head .check { display: flex; gap: 6px; align-items: center; font-size: 12.5px; color: var(--muted); }
-#hist-list { flex: 1; min-height: 0; overflow: auto; padding: 8px 12px 12px; }
+#hist-list, #wrong-list { flex: 1; min-height: 0; overflow: auto; padding: 8px 12px 12px; }
+.wrong-bar { display: flex; gap: 8px; padding: 8px 12px 0; }
+.wrong-warning { color: var(--muted); font-size: 12.5px; margin-bottom: 6px; }
+.wrong-why { font-size: 13px; }
+.hist-item .meta button { margin-left: auto; }
+.kept.wrong { border-left-color: #b0482d; background: #fdf1ee; }
+.kept.wrong .link { margin-top: 3px; }
+.finding.theirs .f-meta { color: #8a5a00; }
 .hist-item { border: 1px solid var(--line); border-radius: 8px; background: var(--card); margin-bottom: 8px; }
 .hist-item summary { cursor: pointer; padding: 7px 10px; list-style-position: inside; }
 .hist-item .hist-when, .hist-item .hist-first { padding-left: 16px; }

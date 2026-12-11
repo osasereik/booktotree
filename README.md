@@ -223,6 +223,32 @@ two facing pages is sent as two halves so small print stays readable.
 - With an answer on screen, drag the bar between the warnings and the answer
   to give either more room; double-click it to go back to the automatic size.
 
+## When the earlier reviewer marked something correct that is not
+
+For a lead checking a first reviewer's work. On the site such a warning reads
+"Marked correct by Jared".
+
+- In the panel, a warning the earlier reviewer answered with the OK button
+  shows "marked correct by Jared · to check" and is ticked like an open
+  warning, so **Ask about this bucket** covers it. Clicking that warning on
+  the site asks about it by itself, as with any other warning.
+- Claude (or Gemini) is told who gave the answer and asked whether the page
+  scans bear it out. When a scan shows the answer is wrong, the reason is
+  saved with a copy of that page's scan (two pages at most), and a box under
+  the answer says so. Nothing is saved when the assistant is unsure, when the
+  page was not sent, or when the answer holds.
+- The flag button lists what is saved for the book that is open: the bucket,
+  the warning, who marked it, the page and the reason. **Open the report**
+  shows them on one page with the page scans, which can be printed or saved
+  as a PDF; **Open the folder** shows the files. **Remove** deletes one, for
+  when you have read the page and the reviewer was right after all.
+- This is the assistant's reading, not a finding of the site: read the page
+  before you pass one on. Nothing is sent to the site or to the reviewer; the
+  mark on the site stays as it is until you change it there yourself.
+- A warning answered "Not ok, publish anyway" is not treated this way, and
+  neither is your own answer. As a first reviewer (not a lead) nothing is
+  saved.
+
 ## Using Gemini instead of Claude
 
 - In the settings, **Assistant** chooses who answers. The choice takes
@@ -284,5 +310,7 @@ two facing pages is sent as two halves so small print stays readable.
 
 - `booktotree_review.py`, `review_ui/` - the app and its panel.
 - `review_assistant/` (not committed) - your settings, your own instructions
-  for Claude (`instructions.txt`), past answers (`answers.jsonl`), and the
-  notes kept for each book (`book_notes/`).
+  for Claude (`instructions.txt`), past answers (`answers.jsonl`), the
+  notes kept for each book (`book_notes/`), and the earlier reviewer's wrong
+  answers (`wrong_answers/`, one folder per book: `report.html`, the page
+  copies and `cases.json`).

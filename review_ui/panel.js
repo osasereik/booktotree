@@ -234,8 +234,8 @@
       if (cut.length >= 16 && text.includes(cut)) out.push(f.key);
     });
     if (!out.length) {     // no text match: fall back on a warning title that only one open warning has
-      b.findings.filter((f) => !f.marked).forEach((f) => {
-        const same = b.findings.filter((g) => !g.marked && g.title === f.title);
+      b.findings.filter((f) => !f.marked || f.reviewer).forEach((f) => {
+        const same = b.findings.filter((g) => (!g.marked || g.reviewer) && g.title === f.title);
         if (same.length === 1 && f.title.length >= 8 && text.includes(norm(f.title))) out.push(f.key);
       });
     }
@@ -299,6 +299,8 @@
     let open = b.findings.filter((f) => !f.marked && !f.informational && f.direct);
     if (!open.length) open = b.findings.filter((f) => !f.marked && !f.informational);
     open.slice(0, 4).forEach((f) => t.findings.add(f.key));
+    // What the earlier reviewer marked correct is there to be checked too.
+    b.findings.filter((f) => f.reviewer && !f.informational).slice(0, 4).forEach((f) => t.findings.add(f.key));
     defaultPages();
   }
   function defaultPages() {
@@ -357,12 +359,13 @@
         box.append(el("div", { class: "ctx-label" }, ["Warnings", el("span", { class: "count", text: t.findings.size + " of " + b.findings.length + " ticked" })]));
         b.findings.forEach((f) => {
           const on = t.findings.has(f.key);
-          const row = el("label", { class: "finding" + (on ? " on" : "") + (f.marked ? " done" : "") }, [
+          const answered = f.reviewer ? (f.okLabel && f.okLabel !== "This is correct" ? "answered \u201C" + f.okLabel + "\u201D" : "marked correct") + " by " + (f.answeredBy || "the earlier reviewer") + " \u00B7 to check" : "";
+          const row = el("label", { class: "finding" + (on ? " on" : "") + (f.marked && !f.reviewer ? " done" : "") + (f.reviewer ? " theirs" : "") }, [
             el("input", { type: "checkbox", checked: on, onchange: (e) => { e.target.checked ? t.findings.add(f.key) : t.findings.delete(f.key); defaultPages(); renderContext(); } }),
             el("div", {}, [
               el("div", { class: "f-title", text: f.title }),
               el("div", { class: "f-text", text: f.text }),
-              el("div", { class: "f-meta", text: [f.pages.length ? "Pages " + f.pages.join(", ") : "", f.marked ? "already marked" : "", f.informational ? "for information" : "", !f.direct ? "raised on a related person" : ""].filter(Boolean).join(" · ") }),
+              el("div", { class: "f-meta", text: [f.pages.length ? "Pages " + f.pages.join(", ") : "", answered || (f.marked ? "already marked" : ""), f.informational ? "for information" : "", !f.direct ? "raised on a related person" : ""].filter(Boolean).join(" · ") }),
             ]),
             el("button", { class: "f-ask", text: "Ask", title: "Ask " + ai() + " about just this warning, with its pages", disabled: !(S.ctx && S.ctx.ready),
               onclick: (e) => { e.preventDefault(); e.stopPropagation(); askFindings([f.key], false); } }),
@@ -468,6 +471,11 @@
             el("div", { class: "kept-label", text: "Remembered for this book" }),
             el("ul", {}, turn.notes.map((n) => el("li", { text: n }))),
           ]) : null,
+          turn.wrong && turn.wrong.length ? el("div", { class: "kept wrong", title: "Kept with a copy of the page scan. The flag button at the top lists them all." }, [
+            el("div", { class: "kept-label", text: "Saved: marked correct, but the page says otherwise" }),
+            el("ul", {}, turn.wrong.map((w) => el("li", {}, [el("b", { text: w.title + (w.by ? " (" + w.by + ")" : "") + (w.pages && w.pages.length ? ", page " + w.pages.join(", ") : "") + ": " }), el("span", { text: w.why })]))),
+            el("button", { class: "link", text: "See all saved for this book", onclick: openWrong }),
+          ]) : null,
           turn.problem ? el("div", { class: "wants", text: turn.problem }) : null,
           turn.tools && turn.tools.length ? el("div", { class: "wants", text: chatAi() + " also used: " + turn.tools.join(", ") + ". It was told to use only the page scans, so check this answer against the pages." }) : null,
           turn.wants && turn.wants.length ? el("div", { class: "wants" }, [
@@ -550,7 +558,7 @@
   // Every answer is kept. This lists them newest first, whatever bucket is
   // open now, so an instruction can be read again after moving on.
   function showView(name) {
-    ["main", "settings", "history"].forEach((v) => { $("view-" + v).hidden = v !== name; });
+    ["main", "settings", "history", "wrong"].forEach((v) => { $("view-" + v).hidden = v !== name; });
   }
   function firstLine(text) {
     const line = String(text || "").split("\n").map((l) => l.replace(/[*_#>`]/g, "").trim()).find(Boolean) || "";
@@ -581,6 +589,54 @@
     try { S.history = await api("/history"); } catch (e) { S.history = { answers: [], book: null }; }
     renderHistory();
     $("hist-list").scrollTop = 0;
+  }
+
+  // ------------------------------- the earlier reviewer's wrong answers
+  // Warnings the earlier reviewer marked correct that the assistant found the
+  // page does not bear out: the reason, kept with a copy of the page scan.
+  function renderWrong() {
+    const box = $("wrong-list"), w = S.wrong;
+    box.textContent = "";
+    $("wrong-report").disabled = $("wrong-folder").disabled = !(w && w.cases.length);
+    if (!w) return;
+    if (w.error) box.append(el("div", { class: "error", text: w.error }));
+    if (!w.cases.length) {
+      box.append(el("div", { class: "hist-empty", text: w.book
+        ? "Nothing saved for this book. When you ask about a warning the earlier reviewer marked correct and the page shows it is not, the reason and a copy of the page are kept here."
+        : "Open a book first. What is saved is listed for the book that is open." }));
+      return;
+    }
+    w.cases.forEach((c, i) => {
+      box.append(el("details", { class: "hist-item", open: i === 0 }, [
+        el("summary", null, [
+          el("b", { text: c.bucketName || c.bucket || "Bucket" }),
+          el("span", { class: "hist-when", text: [c.title, "marked \u201C" + (c.answer || "This is correct") + "\u201D by " + (c.by || "the earlier reviewer"), c.pages && c.pages.length ? "page " + c.pages.join(", ") : ""].filter(Boolean).join(" \u00B7 ") }),
+          el("span", { class: "hist-first", text: firstLine(c.why) }),
+        ]),
+        el("div", { class: "answer" }, [
+          el("div", { class: "wrong-warning", text: c.text }),
+          el("div", { class: "wrong-why" }, [el("b", { text: "Why it is not correct: " }), el("span", { text: c.why })]),
+        ]),
+        el("div", { class: "meta" }, [
+          el("span", { text: "Saved " + c.at + (c.images && c.images.length ? " with the scan of page " + c.pages.join(", ") : " (no page copy)") }),
+          el("button", { class: "link", text: "Remove", title: "Remove this one, for example when you have read the page and the reviewer was right", onclick: async () => {
+            if (!window.confirm("Remove this saved answer and its page copy?")) return;
+            S.wrong = await api("/wrong", { book: c.book, remove: c.id }); renderWrong();
+          } }),
+        ]),
+      ]));
+    });
+  }
+  async function openWrong() {
+    showView("wrong");
+    try { S.wrong = await api("/wrong"); } catch (e) { S.wrong = { cases: [], book: null, error: String(e.message || e) }; }
+    renderWrong();
+    $("wrong-list").scrollTop = 0;
+  }
+  async function showWrong(what) {
+    if (!S.wrong || !S.wrong.book) return;
+    try { const r = await api("/wrong", { book: S.wrong.book, open: what }); if (r.error) throw new Error(r.error); }
+    catch (e) { S.wrong.error = "Could not open it: " + String(e.message || e); renderWrong(); }
   }
 
   // --------------------------------------------------------- the settings
@@ -698,6 +754,10 @@
     $("btn-history").onclick = () => ($("view-history").hidden ? openHistory() : showView("main"));
     $("hist-back").onclick = () => showView("main");
     $("hist-book").onchange = renderHistory;
+    $("btn-wrong").onclick = () => ($("view-wrong").hidden ? openWrong() : showView("main"));
+    $("wrong-back").onclick = () => showView("main");
+    $("wrong-report").onclick = () => showWrong("report");
+    $("wrong-folder").onclick = () => showWrong("folder");
     wireSplit();
     $("btn-reload").onclick = () => { if (!okToReload()) return; try { site.contentWindow.location.reload(); } catch (e) { site.src = "/"; } };
     $("btn-new").onclick = async () => { await api("/clear", {}); S.chatSig = "x"; setChat(null); S.expanded = true; renderContext(); };
@@ -785,6 +845,7 @@
     renderContext();
     if (location.hash === "#settings") openSettings();
     if (location.hash === "#history") openHistory();
+    if (location.hash === "#wrong") openWrong();
     tick();
   }
   start();
