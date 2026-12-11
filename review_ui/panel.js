@@ -1,6 +1,6 @@
 /* The Claude panel beside the Review Console. It watches which bucket is open
    (the app on this computer tells it), lets you tick warnings and page scans,
-   and shows Claude's answer. It never changes anything on the site. */
+   and shows the answer from Claude or Gemini. It never changes anything on the site. */
 (function () {
   "use strict";
   const KEY = window.ASSISTANT_KEY;
@@ -315,6 +315,10 @@
     S.ticks.pages.forEach((p) => all.add(p));
     return [...all].sort((a, b2) => a - b2);
   }
+  // Who answers: Claude or Gemini, as chosen in Settings. A conversation keeps
+  // the one it was started with.
+  function ai() { return (S.ctx && S.ctx.assistantName) || "Claude"; }
+  function chatAi() { return (S.chat && S.chat.assistantName) || ai(); }
   function chatIsAbout(b) { return !!(S.chat && S.chat.about && b && S.chat.about.book === b.book && S.chat.about.key === b.key); }
 
   function renderContext() {
@@ -338,7 +342,7 @@
     if (!b) {
       const signedIn = S.ctx && S.ctx.signedIn;
       box.append(el("div", { class: "ctx-empty", text: S.bucketLoading ? "Reading the bucket…" : signedIn
-        ? "Open a bucket in a merge review and it appears here with its warnings and pages. You can also ask about whatever is on screen: type a question and add the page numbers Claude should see."
+        ? "Open a bucket in a merge review and it appears here with its warnings and pages. You can also ask about whatever is on screen: type a question and add the page numbers " + ai() + " should see."
         : "Sign in on the left. Then open a bucket in a merge review and it appears here with its warnings and pages." }));
     } else {
       box.append(el("div", { class: "ctx-title" }, [el("b", { text: b.name }), el("span", { class: "ctx-sub", text: plural(b.count, "record") + " in " + plural(b.groups, "group") })]));
@@ -360,7 +364,7 @@
               el("div", { class: "f-text", text: f.text }),
               el("div", { class: "f-meta", text: [f.pages.length ? "Pages " + f.pages.join(", ") : "", f.marked ? "already marked" : "", f.informational ? "for information" : "", !f.direct ? "raised on a related person" : ""].filter(Boolean).join(" · ") }),
             ]),
-            el("button", { class: "f-ask", text: "Ask", title: "Ask Claude about just this warning, with its pages", disabled: !(S.ctx && S.ctx.claude),
+            el("button", { class: "f-ask", text: "Ask", title: "Ask " + ai() + " about just this warning, with its pages", disabled: !(S.ctx && S.ctx.ready),
               onclick: (e) => { e.preventDefault(); e.stopPropagation(); askFindings([f.key], false); } }),
           ]);
           box.append(row);
@@ -393,7 +397,7 @@
         } }));
       box.append(chips);
     }
-    const note = el("textarea", { id: "note", rows: "1", placeholder: b ? "Add a question or note for Claude (optional)" : "What do you want to ask?" });
+    const note = el("textarea", { id: "note", rows: "1", placeholder: b ? "Add a question or note for " + ai() + " (optional)" : "What do you want to ask?" });
     note.value = S.note;
     note.addEventListener("input", () => { S.note = note.value; });
     note.addEventListener("keydown", (e) => { if (e.key === "Enter" && (e.ctrlKey || !e.shiftKey && !b)) { e.preventDefault(); ask(); } });
@@ -402,8 +406,8 @@
     const working = S.asking || (S.chat && S.chat.status === "working");
     const tooMany = t.pages.size > max;
     const nothing = !b && !S.note.trim() && !t.pages.size;
-    const button = el("button", { class: "primary", id: "ask", text: b ? "Ask Claude about this bucket" : "Ask Claude", disabled: working || tooMany || !(S.ctx && S.ctx.claude), title: "Alt+A", onclick: ask });
-    const why = tooMany ? "Untick some pages: at most " + max + " go in one question." : working ? "Claude is working…" : b && !t.pages.size ? "No pages ticked: Claude will only see the records." : nothing ? "" : "";
+    const button = el("button", { class: "primary", id: "ask", text: b ? "Ask " + ai() + " about this bucket" : "Ask " + ai() + "", disabled: working || tooMany || !(S.ctx && S.ctx.ready), title: "Alt+A", onclick: ask });
+    const why = tooMany ? "Untick some pages: at most " + max + " go in one question." : working ? "" + ai() + " is working…" : b && !t.pages.size ? "No pages ticked: " + ai() + " will only see the records." : nothing ? "" : "";
     foot.append(el("div", { class: "ask-row" }, [button, el("span", { class: "why", text: why })]));
     if (b && b.past && b.past.length) {
       const past = el("details", { class: "past", open: !!S.pastNotice }, [el("summary", { text: "Earlier answers for this bucket (" + b.past.length + ")" })]);
@@ -450,7 +454,7 @@
     if (chat.about) box.append(el("div", { class: "thread-about", text: "About " + chat.about.name }));
     chat.turns.forEach((turn) => {
       if (turn.role === "user" && turn.auto) {
-        box.append(el("div", { class: "turn auto", text: "Fetched " + (turn.pages && turn.pages.length > 1 ? "pages " : "page ") + (turn.pages || []).join(", ") + " for Claude" }));
+        box.append(el("div", { class: "turn auto", text: "Fetched " + (turn.pages && turn.pages.length > 1 ? "pages " : "page ") + (turn.pages || []).join(", ") + " for " + chatAi() + "" }));
         return;
       }
       if (turn.role === "user") {
@@ -465,8 +469,9 @@
             el("ul", {}, turn.notes.map((n) => el("li", { text: n }))),
           ]) : null,
           turn.problem ? el("div", { class: "wants", text: turn.problem }) : null,
+          turn.tools && turn.tools.length ? el("div", { class: "wants", text: chatAi() + " also used: " + turn.tools.join(", ") + ". It was told to use only the page scans, so check this answer against the pages." }) : null,
           turn.wants && turn.wants.length ? el("div", { class: "wants" }, [
-            el("span", { text: "Claude wants " + (turn.wants.length > 1 ? "pages " : "page ") + turn.wants.join(", ") + ". " }),
+            el("span", { text: "" + chatAi() + " wants " + (turn.wants.length > 1 ? "pages " : "page ") + turn.wants.join(", ") + ". " }),
             el("button", { text: "Send " + (turn.wants.length > 1 ? "them" : "it"), disabled: chat.status === "working", onclick: async () => {
               const reply = await api("/say", { text: "", pages: turn.wants });
               if (reply.chat) { S.chatSig = ""; setChat(reply.chat); }
@@ -496,7 +501,8 @@
   function modelName() {
     const live = S.chat && S.chat.model;
     if (live) return live.replace(/^claude-/, "").replace(/-(\d+)-(\d+)$/, " $1.$2").replace(/-(\d+)$/, " $1");
-    return S.settings ? S.settings.model : "";
+    if (!S.settings) return "";
+    return S.ctx && S.ctx.assistant === "gemini" ? (S.settings.gemini_model || "default model") : S.settings.model;
   }
 
   let chatTimer = null;
@@ -530,7 +536,7 @@
   }
   function ask() {
     const b = S.bucket, t = S.ticks, max = (S.ctx && S.ctx.maxPages) || 10;
-    if (S.asking || (S.chat && S.chat.status === "working") || t.pages.size > max || !(S.ctx && S.ctx.claude)) return;
+    if (S.asking || (S.chat && S.chat.status === "working") || t.pages.size > max || !(S.ctx && S.ctx.ready)) return;
     const note = $("note") ? $("note").value : S.note;
     if (!b && !note.trim() && !t.pages.size) { if ($("note")) $("note").focus(); return; }
     sendAsk({
@@ -584,6 +590,13 @@
     const fill = (select, values, current, names) => { select.textContent = ""; values.forEach((v) => select.append(el("option", { value: v, text: (names && names[v]) || v, selected: v === current }))); };
     fill($("set-model"), reply.models, reply.settings.model, { sonnet: "Sonnet (faster)", opus: "Opus (recommended)", fable: "Fable (most capable, uses more of your limit)", haiku: "Haiku (fastest)" });
     fill($("set-effort"), reply.efforts, reply.settings.effort, { "": "Default", low: "Low (quicker)", medium: "Medium", high: "High", xhigh: "Extra high (slower)" });
+    $("set-assistant").textContent = "";
+    (reply.assistants || []).forEach((a) => $("set-assistant").append(el("option", { value: a.id, text: a.name + (a.id === "gemini" ? " (Google, through Antigravity)" : " (through Claude Code)") + (a.found ? "" : " \u2014 not installed"), selected: a.id === reply.settings.assistant })));
+    const gm = [{ id: "", name: "Default" }].concat(reply.geminiModels || []);
+    if (reply.settings.gemini_model && !gm.some((m) => m.id === reply.settings.gemini_model)) gm.push({ id: reply.settings.gemini_model, name: reply.settings.gemini_model });
+    $("set-gemini-model").textContent = "";
+    gm.forEach((m) => $("set-gemini-model").append(el("option", { value: m.id, text: m.name, selected: m.id === reply.settings.gemini_model })));
+    showAssistantRows();
     $("set-split").checked = reply.settings.split_spreads;
     $("set-auto").checked = reply.settings.auto_ask !== false;
     $("set-autopages").checked = reply.settings.auto_pages !== false;
@@ -604,15 +617,19 @@
     const reply = await api("/settings", { clear_scans: true });
     showScans(reply.scans);
   }
+  function showAssistantRows() {
+    const gemini = $("set-assistant").value === "gemini";
+    $("row-model").hidden = gemini; $("row-effort").hidden = gemini; $("row-gemini-model").hidden = !gemini;
+  }
   function showNotes(notes) {
     S.notesBook = notes ? notes.book : "";
     $("set-notes-box").hidden = !notes;
     if (!notes) return;
     $("set-notes").value = notes.text;
-    $("set-notes-hint").textContent = "For " + notes.title + ". Claude adds a line here when a bucket settles who someone is or shows a way this book keeps being misread, and gets these lines with every later question about the book. One note per line. Correct or delete any that are wrong, then Save.";
+    $("set-notes-hint").textContent = "For " + notes.title + ". The assistant adds a line here when a bucket settles who someone is or shows a way this book keeps being misread, and gets these lines with every later question about the book. One note per line. Correct or delete any that are wrong, then Save.";
   }
   async function saveSettings(reset) {
-    const body = { model: $("set-model").value, effort: $("set-effort").value, split_spreads: $("set-split").checked, auto_ask: $("set-auto").checked, auto_pages: $("set-autopages").checked, instructions: $("set-instructions").value, reset: !!reset };
+    const body = { assistant: $("set-assistant").value, gemini_model: $("set-gemini-model").value, model: $("set-model").value, effort: $("set-effort").value, split_spreads: $("set-split").checked, auto_ask: $("set-auto").checked, auto_pages: $("set-autopages").checked, instructions: $("set-instructions").value, reset: !!reset };
     if (S.notesBook) body.notes = { book: S.notesBook, text: $("set-notes").value };
     const reply = await api("/settings", body);
     S.settings = reply.settings;
@@ -689,6 +706,7 @@
     $("set-save").onclick = () => saveSettings(false);
     $("set-reset").onclick = () => saveSettings(true);
     $("set-scans-clear").onclick = () => clearScans().catch(() => {});
+    $("set-assistant").onchange = showAssistantRows;
     $("followup").addEventListener("submit", async (e) => {
       e.preventDefault();
       const text = $("followup-text").value.trim();
@@ -724,13 +742,17 @@
   async function tick() {
     try {
       const ctx = await api("/context");
-      const shape = [ctx.signedIn, ctx.claude, ctx.book].join("|");
+      const shape = [ctx.signedIn, ctx.ready, ctx.book, ctx.assistant].join("|");
+      $("ai-name").textContent = chatAi();
+      if (ctx.assistant !== (S.ctx || {}).assistant) setTimeout(() => { $("model-tag").textContent = modelName(); }, 0);
       const reshaped = shape !== S.ctxShape;
       S.ctx = ctx; S.ctxShape = shape;
       const sig = ctx.chat ? ctx.chat.id + ":" + ctx.chat.rev : "";
       if (sig !== S.chatSig && !(S.chat && S.chat.status === "working")) setChat((await api("/chat")).chat);
-      $("banner").hidden = ctx.claude;
-      if (!ctx.claude) $("banner").textContent = "Claude Code was not found on this computer. Install it, run “claude” once in a terminal to sign in, then reopen this window.";
+      $("banner").hidden = ctx.ready;
+      if (!ctx.ready) $("banner").textContent = ctx.assistant === "gemini"
+        ? "Google’s Antigravity program (agy) was not found on this computer. Install Antigravity and run “agy” once in a terminal to sign in with your Google account, or choose Claude in Settings."
+        : "Claude Code was not found on this computer. Install it, run “claude” once in a terminal to sign in, then reopen this window.";
       const id = ctx.bucket ? ctx.bucket.book + "\n" + ctx.bucket.key + "\n" + ctx.bucket.at : "";
       if (id !== S.bucketId) {
         S.bucketId = id; S.bucketSeq = ctx.bucket ? ctx.bucket.seq : -1; lastBucketLoad = Date.now();

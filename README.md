@@ -129,7 +129,7 @@ copy is kept in `backups/` (the newest 12 are kept). If the log is ever
 damaged, the next check carries on from the newest backup and keeps the
 damaged file beside it.
 
-# booktotree review window (the Review Console with Claude beside it)
+# booktotree review window (the Review Console with Claude or Gemini beside it)
 
 A second, separate app. It opens the real Review Console in its own window
 with a Claude panel on the right, so a merge review no longer means taking
@@ -146,6 +146,8 @@ Needs Python 3.8+, Microsoft Edge (or Chrome), and Claude Code installed and
 signed in on this computer (`npm install -g @anthropic-ai/claude-code`, then
 run `claude` once). Claude answers through that sign-in: there is no API key
 and no separate bill; questions count against your normal Claude usage.
+Gemini can answer instead of Claude; see "Using Gemini instead of Claude"
+below for what that needs.
 Pillow (`pip install pillow`) is optional but recommended: with it, a scan of
 two facing pages is sent as two halves so small print stays readable.
 
@@ -196,7 +198,8 @@ two facing pages is sent as two halves so small print stays readable.
   "This book only" narrows the list to the book you are in.
 - Away from a bucket (an extraction page, tree review) you can still type a
   question and add page numbers; Claude is sent the text on screen instead.
-- The gear opens the settings: the model, how hard it thinks, and the
+- The gear opens the settings: which assistant answers (Claude or Gemini),
+  the model, how hard it thinks, and the
   **instructions for Claude**, which are sent with every question. Paste your
   own review rules there (for example the instructions from your Claude
   project) to replace the built-in ones.
@@ -220,6 +223,38 @@ two facing pages is sent as two halves so small print stays readable.
 - With an answer on screen, drag the bar between the warnings and the answer
   to give either more room; double-click it to go back to the automatic size.
 
+## Using Gemini instead of Claude
+
+- In the settings, **Assistant** chooses who answers. The choice takes
+  effect with the next question you ask; follow-ups in a conversation stay
+  with the assistant that started it. Everything above that says "Claude"
+  works the same way with Gemini: clicked warnings, fetching further pages,
+  the notes kept for each book, earlier answers. The panel's title shows who
+  is answering.
+- Gemini answers through Google's Antigravity program (`agy`), which must be
+  installed on this computer and signed in with your Google account (run
+  `agy` once in a terminal to sign in). There is no API key; questions count
+  against that account's Gemini allowance, which `agy usage` shows. The app
+  runs Antigravity as it is and reads its answer; it does not take or use the
+  Google sign-in itself.
+- **Gemini model** lists the models your account offers, as `agy models`
+  reports them.
+- Antigravity accepts text only, so for each conversation the app puts copies
+  of the page scans being sent in a folder of their own under
+  `%LOCALAPPDATA%\booktotree-review\gemini`, and Gemini opens them from
+  there. The folder is deleted when the conversation is cleared or the window
+  closes, and anything left behind is deleted at the next start.
+- Gemini is started with running commands, writing files, opening web
+  addresses and add-on servers all refused, and with no access outside that
+  folder. Antigravity has no switch for its web search, so Gemini is told not
+  to use it; if it uses anything other than reading the scans, a line under
+  the answer names what it used, and that answer should be checked against
+  the pages.
+- Antigravity keeps its own record of each conversation under
+  `%USERPROFILE%\.gemini\antigravity-cli`. The app cannot turn that off; the
+  record holds the bucket's records and the answer, like any conversation you
+  have in Antigravity yourself.
+
 ## What it does and does not do
 
 - The window shows the site through a small pass-through on this computer
@@ -240,9 +275,10 @@ two facing pages is sent as two halves so small print stays readable.
 - Claude decides from the page images. The records and any text on screen
   only tell it where to look; it is told never to treat them as proof of what
   the book prints.
-- What goes to Claude is what you used to paste by hand: the bucket and the
-  page scans. To recognise a clicked warning, the panel reads the text on the
-  site's screen; it does not click or type anything there.
+- What goes to Claude (or Gemini, when it is chosen) is what you used to
+  paste by hand: the bucket and the page scans. To recognise a clicked
+  warning, the panel reads the text on the site's screen; it does not click
+  or type anything there.
 
 ## Files
 

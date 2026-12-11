@@ -13,7 +13,7 @@
   <div id="grip" title="Drag to resize the panel"></div>
   <aside id="panel" aria-label="Claude">
     <header>
-      <strong>Claude</strong>
+      <strong id="ai-name">Claude</strong>
       <span id="model-tag" class="tag" title="The model answering. Change it in Settings."></span>
       <span class="spacer"></span>
       <button id="btn-history" class="icon" title="Earlier answers: everything Claude has told you, newest first, for every bucket">&#x2630;</button>
@@ -52,16 +52,22 @@
     <section id="view-settings" hidden>
       <div class="settings-body">
         <h2>Settings</h2>
-        <label class="row">Model
+        <label class="row">Assistant
+          <select id="set-assistant"></select>
+        </label>
+        <label class="row" id="row-model">Model
           <select id="set-model"></select>
         </label>
-        <label class="row">Thinking effort
+        <label class="row" id="row-effort">Thinking effort
           <select id="set-effort"></select>
         </label>
-        <label class="check"><input type="checkbox" id="set-auto"> Ask Claude as soon as I click a warning on the site</label>
-        <label class="check"><input type="checkbox" id="set-autopages"> Let Claude fetch the other pages it needs without asking me</label>
+        <label class="row" id="row-gemini-model" hidden>Gemini model
+          <select id="set-gemini-model"></select>
+        </label>
+        <label class="check"><input type="checkbox" id="set-auto"> Ask as soon as I click a warning on the site</label>
+        <label class="check"><input type="checkbox" id="set-autopages"> Let the assistant fetch the other pages it needs without asking me</label>
         <label class="check"><input type="checkbox" id="set-split"> Split double-page scans in two, so small print stays readable</label>
-        <h2>Instructions for Claude</h2>
+        <h2>Instructions for the assistant</h2>
         <p class="hint">Sent with every question. Paste your own review rules here, for example the instructions from your Claude project.</p>
         <textarea id="set-instructions" spellcheck="false"></textarea>
         <div class="buttons">
@@ -72,14 +78,14 @@
         </div>
         <p class="hint" id="set-note"></p>
         <div id="set-notes-box" hidden>
-          <h2>What Claude remembers about this book</h2>
+          <h2>What is remembered about this book</h2>
           <p class="hint" id="set-notes-hint"></p>
           <textarea id="set-notes" spellcheck="false"></textarea>
         </div>
         <h2>Page scans saved on this computer</h2>
         <p class="hint" id="set-scans"></p>
         <div class="buttons"><button id="set-scans-clear">Delete the saved pages</button></div>
-        <p class="hint">Claude answers through the Claude Code sign-in on this computer. It is sent the bucket's records, its warnings and the page scans you tick, and any further pages it asks for. The panel only reads from the Review Console; it cannot change anything there.</p>
+        <p class="hint">Claude answers through the Claude Code sign-in on this computer; Gemini answers through Google's Antigravity program and the Google account signed in there. Whichever you choose is sent the bucket's records, its warnings and the page scans you tick, and any further pages it asks for. The panel only reads from the Review Console; it cannot change anything there.</p>
       </div>
     </section>
   </aside>

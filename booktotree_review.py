@@ -60,8 +60,22 @@ NOTES_DIR = os.path.join(DATA_DIR, "book_notes")    # what Claude learned about 
 
 MODELS = ("sonnet", "opus", "fable", "haiku")
 EFFORTS = ("", "low", "medium", "high", "xhigh")
+ASSISTANTS = {"claude": "Claude", "gemini": "Gemini"}
 DEFAULTS = {"model": "opus", "effort": "", "split_spreads": True, "panel_width": 430, "auto_ask": True,
-            "auto_pages": True}
+            "auto_pages": True, "assistant": "claude", "gemini_model": ""}
+# Gemini answers through Google's Antigravity program (agy), which is an agent
+# with many tools. It needs one of them here: reading the page scans, which are
+# put in a folder of their own. Everything that can be refused is refused.
+GEMINI_SETTINGS = {"toolPermission": "request-review", "agentMode": "", "allowNonWorkspaceAccess": False,
+                   "permissions": {"deny": ["command(*)", "unsandboxed(*)", "write_file(*)", "read_url(*)",
+                                            "execute_url(*)", "download_url(*)", "mcp(*)"]}}
+GEMINI_READ_TOOLS = ("read_file", "view_file", "list_dir", "find_by_name")
+GEMINI_RULES = (
+    "HOW TO WORK HERE: the page scans are image files in the current folder, listed with each message. Open "
+    "every listed file with your file-reading tool and read the print in the image itself before you answer. "
+    "Use no other tool: do not search the web, open a browser, fetch a URL, run a command or write a file. "
+    "Everything you need is in the message and those images. Do not mention file names or folders in your "
+    "answer; call a scan by its page number.\n\n")
 MAX_PAGES = 10          # page scans in one question
 AUTO_PAGE_ROUNDS = 2    # times Claude may fetch more pages on its own in one conversation
 MAX_SENT_PAGES = 18     # page scans in one conversation, all told
@@ -245,6 +259,10 @@ def read_settings():
             out[flag] = saved[flag]
     if isinstance(saved.get("panel_width"), int):
         out["panel_width"] = max(320, min(900, saved["panel_width"]))
+    if saved.get("assistant") in ASSISTANTS:
+        out["assistant"] = saved["assistant"]
+    if isinstance(saved.get("gemini_model"), str) and re.fullmatch(r"[A-Za-z0-9._-]{0,80}", saved["gemini_model"]):
+        out["gemini_model"] = saved["gemini_model"]
     return out
 
 
@@ -878,9 +896,59 @@ def find_claude():
     return None
 
 
+def find_gemini():
+    """Google's Antigravity program (`agy`), as a command list, or None."""
+    override = os.environ.get("BOOKTOTREE_GEMINI")
+    if override:
+        try:
+            parsed = json.loads(override)
+            if isinstance(parsed, list) and parsed:
+                return [str(x) for x in parsed]
+        except ValueError:
+            pass
+        return [override] if os.path.isfile(override) else None
+    home = os.path.expanduser("~")
+    for c in (os.path.join(home, ".gemini", "bin", "agy.exe"), os.path.join(home, ".gemini", "bin", "agy"),
+              shutil.which("agy.exe"), shutil.which("agy")):
+        if c and os.path.isfile(c):
+            return [c]
+    return None
+
+
+def find_assistant(name):
+    return find_gemini() if name == "gemini" else find_claude()
+
+
+def gemini_models():
+    """[{"id", "name"}] the signed-in Google account can use, as `agy models` lists them."""
+    command = find_gemini()
+    if not command:
+        return []
+
+    def load():
+        flags = 0x08000000 if os.name == "nt" else 0
+        try:
+            done = subprocess.run(command + ["models"], stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+                                  creationflags=flags)
+        except (OSError, subprocess.TimeoutExpired):
+            return []
+        out = []
+        for line in done.stdout.decode("utf-8", "replace").splitlines():
+            slug, tab, label = line.partition("\t")
+            if tab and re.fullmatch(r"[A-Za-z0-9._-]{1,80}", slug.strip()):
+                out.append({"id": slug.strip(), "name": label.strip() or slug.strip()})
+        if not out:
+            raise SiteError("no models listed")      # not worth remembering: ask again next time
+        return out
+    try:
+        return cached(("gemini-models",), 600, load)
+    except SiteError:
+        return []
+
+
 class Chat:
-    """One conversation with Claude: the question about a bucket and any
-    follow-ups. One `claude` process serves the whole conversation."""
+    """One conversation with Claude or Gemini: the question about a bucket and
+    any follow-ups. One process of the assistant serves the whole conversation."""
 
     def __init__(self, chat_id):
         self.id = chat_id
@@ -902,13 +970,18 @@ class Chat:
         self.sent_pages = []       # every page scan sent in this conversation
         self.finding_keys = []     # the warnings the first question was about
         self.auto_rounds = 0       # times Claude fetched pages on its own
+        self.engine = "claude"     # which assistant answers: claude | gemini
+        self.name = "Claude"
+        self.workdir = None        # Gemini: the folder its page scans are put in
+        self.tools_used = []       # Gemini: tools it used besides reading the scans
+        self.turn_started = 0.0
 
     # -- state the panel reads
     def snapshot(self):
         with _lock:
             return {"id": self.id, "turns": [dict(t) for t in self.turns], "status": self.status,
                     "stage": self.stage, "error": self.error, "about": self.about, "model": self.model,
-                    "rev": self.rev}
+                    "rev": self.rev, "assistant": self.engine, "assistantName": self.name}
 
     def _touch(self, **changes):
         with _lock:
@@ -922,6 +995,8 @@ class Chat:
 
     # -- the process
     def _spawn(self, settings):
+        if self.engine == "gemini":
+            return self._spawn_gemini(settings)
         command = find_claude()
         if not command:
             raise SiteError("Claude Code was not found on this computer. Install it (npm install -g "
@@ -944,7 +1019,101 @@ class Chat:
         threading.Thread(target=self._read, args=(self.proc,), daemon=True).start()
         threading.Thread(target=self._read_errors, args=(self.proc,), daemon=True).start()
 
+    def _spawn_gemini(self, settings):
+        command = find_gemini()
+        if not command:
+            raise SiteError("Google's Antigravity program (agy) was not found on this computer. Install Antigravity, "
+                            "run `agy` once in a terminal to sign in with your Google account, then try again.")
+        self.preface = GEMINI_RULES + "INSTRUCTIONS:\n%s\n\n" % read_instructions()
+        self.workdir = os.path.join(LOCAL_DIR, "gemini", re.sub(r"[^A-Za-z0-9_-]", "", self.id) or "chat")
+        os.makedirs(self.workdir, exist_ok=True)
+        args = command + ["--input-format", "stream-json", "--output-format", "stream-json",
+                          "--disable-slash-commands", "--settings", json.dumps(GEMINI_SETTINGS)]
+        if settings.get("gemini_model"):
+            args += ["--model", settings["gemini_model"]]
+            self.model = settings["gemini_model"]
+        flags = 0x08000000 if os.name == "nt" else 0     # no console window
+        self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     cwd=self.workdir, creationflags=flags)
+        threading.Thread(target=self._read_gemini, args=(self.proc,), daemon=True).start()
+        threading.Thread(target=self._read_errors, args=(self.proc,), daemon=True).start()
+
+    def _send_gemini(self, content):
+        """Antigravity takes text only, so each scan becomes an image file in
+        the conversation's folder and the message says which files to open."""
+        texts, files = [], []
+        for block in content:
+            if block.get("type") != "image":
+                texts.append(block.get("text") or "")
+                continue
+            label = texts.pop().rstrip(": ") if texts and texts[-1].startswith("Scan of page") else "Scan %d" % (len(files) + 1)
+            kind = (block.get("source") or {}).get("media_type") or "image/jpeg"
+            name = re.sub(r"[^a-z0-9]+", "-", label.lower().replace("scan of ", "")).strip("-") + (
+                {"image/png": ".png", "image/webp": ".webp", "image/gif": ".gif"}.get(kind, ".jpg"))
+            with open(os.path.join(self.workdir, name), "wb") as f:
+                f.write(base64.b64decode(block["source"]["data"]))
+            files.append("- %s  (%s)" % (name, label))
+        head = ("PAGE SCANS - the scans this message calls \"attached\" are these image files in the current "
+                "folder. Open each one and read it before answering:\n%s\n\n" % "\n".join(files)) if files else ""
+        self.turn_started = time.time()
+        line = {"event": "user", "message": {"content": head + "\n\n".join(t for t in texts if t)}}
+        self.proc.stdin.write((json.dumps(line) + "\n").encode("utf-8"))
+        self.proc.stdin.flush()
+
+    def _read_gemini(self, proc):
+        for raw in proc.stdout:
+            try:
+                event = json.loads(raw.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            kind = event.get("event")
+            if kind == "init":
+                self._touch(model=(event.get("init") or {}).get("model") or self.model or "gemini",
+                            stage="Gemini is reading")
+            elif kind == "step_update":
+                step = event.get("step_update") or {}
+                if step.get("step_type") == "tool":
+                    tool = str(step.get("tool_name") or "tool")
+                    with _lock:
+                        if self.turns and self.turns[-1]["role"] == "assistant" and not self.turns[-1].get("done"):
+                            self.turns.pop()         # what it said before reaching for a tool is not the answer
+                        if tool not in GEMINI_READ_TOOLS and tool not in self.tools_used:
+                            self.tools_used.append(tool)
+                        self.stage = "Gemini is reading the page scans" if tool in GEMINI_READ_TOOLS else "Gemini is working"
+                        self.rev += 1
+                elif step.get("step_type") == "agent_response" and step.get("text_delta"):
+                    self._append(step["text_delta"])
+            elif kind == "result":
+                result = event.get("result") or {}
+                response = result.get("response") if isinstance(result.get("response"), str) else ""
+                seconds = max(0.0, time.time() - self.turn_started) if self.turn_started else 0.0
+                if result.get("status") != "SUCCESS" or not response.strip():
+                    problem = result.get("error")
+                    if isinstance(problem, dict):
+                        problem = problem.get("message") or json.dumps(problem)
+                    tail = " ".join(self.stderr_tail)[-300:]
+                    self._finish_turn({"is_error": True, "result": str(
+                        problem or ("Gemini gave no answer. %s" % tail if tail else "Gemini gave no answer."))})
+                    continue
+                with _lock:
+                    if self.turns and self.turns[-1]["role"] == "assistant" and not self.turns[-1].get("done"):
+                        self.turns[-1]["text"] = response       # the whole answer, as the program reports it
+                    else:
+                        self.turns.append({"role": "assistant", "text": response})
+                    if self.tools_used:
+                        self.turns[-1]["tools"] = list(self.tools_used)
+                        self.tools_used = []
+                self._finish_turn({"is_error": False, "result": response, "duration_ms": seconds * 1000})
+        proc.wait()
+        with _lock:
+            if self.proc is proc and self.status == "working" and not self.stopped:
+                tail = " ".join(self.stderr_tail)[-400:]
+                self._fail("Gemini stopped unexpectedly. %s" % tail if tail else
+                           "Gemini stopped unexpectedly. Open a terminal and run `agy` to check it is signed in.")
+
     def _send(self, content):
+        if self.engine == "gemini":
+            return self._send_gemini(content)
         message = {"type": "user", "message": {"role": "user", "content": content}}
         self.proc.stdin.write((json.dumps(message) + "\n").encode("utf-8"))
         self.proc.stdin.flush()
@@ -1002,7 +1171,7 @@ class Chat:
             if not self.turns or self.turns[-1]["role"] != "assistant" or self.turns[-1].get("done"):
                 self.turns.append({"role": "assistant", "text": ""})
             self.turns[-1]["text"] += text
-            self.stage = "Claude is answering"
+            self.stage = "%s is answering" % self.name
             self.rev += 1
 
     def _finish_turn(self, event):
@@ -1010,7 +1179,7 @@ class Chat:
             answer = self.turns[-1] if self.turns and self.turns[-1]["role"] == "assistant" else None
             if event.get("is_error"):
                 note = self.limit_note
-                self._fail(note or str(event.get("result") or "Claude could not answer."))
+                self._fail(note or str(event.get("result") or "%s could not answer." % self.name))
                 return
             if answer is None and event.get("result"):
                 self._append(str(event["result"]))
@@ -1067,6 +1236,8 @@ class Chat:
         """Runs in its own thread: gather the bucket, fetch the scans, ask."""
         try:
             settings = read_settings()
+            self.engine = settings["assistant"] if settings.get("assistant") in ASSISTANTS else "claude"
+            self.name = ASSISTANTS[self.engine]
             self._spawn(settings)          # starts up while the scans are fetched
             token = (opened or {}).get("token") or SEEN.token
             role = (opened or {}).get("role") if opened else SEEN.role
@@ -1108,7 +1279,7 @@ class Chat:
                 self.turns.append({"role": "user", "text": shown, "pages": pages,
                                    "findings": [f["text"] for f in findings if f["key"] in chosen]})
                 self.first = content
-                self.stage = "Waiting for Claude"
+                self.stage = "Waiting for %s" % self.name
                 self.rev += 1
             if self.stopped:
                 return
@@ -1137,8 +1308,8 @@ class Chat:
         with _lock:
             if self.status == "working" and not self.stopped:
                 tail = " ".join(self.stderr_tail)[-400:]
-                self._fail(self.limit_note or ("Claude stopped unexpectedly. %s" % tail if tail
-                                               else "Could not ask Claude: %s" % error))
+                self._fail(self.limit_note or ("%s stopped unexpectedly. %s" % (self.name, tail) if tail
+                                               else "Could not ask %s: %s" % (self.name, error)))
 
     def say(self, text, pages=(), auto=False):
         """A follow-up in the same conversation, with more page scans if asked.
@@ -1159,7 +1330,7 @@ class Chat:
             if auto:
                 turn["auto"] = True
             self.turns.append(turn)
-            self.status, self.error, self.stage, self.stopped = "working", None, "Waiting for Claude", False
+            self.status, self.error, self.stage, self.stopped = "working", None, "Waiting for %s" % self.name, False
             self.rev += 1
         if pages:      # fetching scans takes a moment: do not hold the panel up
             threading.Thread(target=self._follow_up, args=(text, pages, earlier), daemon=True).start()
@@ -1179,7 +1350,7 @@ class Chat:
                     return self._pages_failed(pages, str(e))
                 with _lock:
                     self.sent_pages += [p for p in pages if p not in self.sent_pages]
-                self._touch(stage="Waiting for Claude")
+                self._touch(stage="Waiting for %s" % self.name)
                 if self.stopped:
                     return
             said = "REVIEWER'S FOLLOW-UP%s: %s" % (
@@ -1237,6 +1408,11 @@ class Chat:
                 proc.kill()
             except OSError:
                 pass
+        if proc and proc.stdin:
+            try:
+                proc.stdin.close()
+            except OSError:
+                pass
 
     def stop(self):
         with _lock:
@@ -1250,9 +1426,16 @@ class Chat:
                 self.rev += 1
         self._kill()
 
-    def close(self):
+    def close(self, wait=False):
         self.stopped = True
         self._kill()
+        if self.workdir:           # the copies of the scans made for Gemini
+            folder = self.workdir
+            tidy = threading.Thread(target=lambda: (time.sleep(1.5), shutil.rmtree(folder, ignore_errors=True)),
+                                    daemon=True)
+            tidy.start()
+            if wait:               # the app is closing: stay until the copies are gone
+                tidy.join(5)
 
 
 CHAT = None
@@ -1597,7 +1780,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                   "seq": bucket["seq"]} if bucket else None,
                        "viewed": SEEN.pages_since(bucket["book"], bucket["at"]) if bucket else [],
                        "chat": {"id": chat.id, "rev": chat.rev, "status": chat.status} if chat else None,
-                       "claude": bool(find_claude()), "maxPages": MAX_PAGES, "sent": dict(SEEN.sent)}
+                       "maxPages": MAX_PAGES, "sent": dict(SEEN.sent)}
+                assistant = read_settings().get("assistant")
+                assistant = assistant if assistant in ASSISTANTS else "claude"
+                out.update(assistant=assistant, assistantName=ASSISTANTS[assistant],
+                           ready=bool(find_assistant(assistant)), claude=bool(find_claude()))
             return out
         if get and path == "/bucket":
             bucket = SEEN.open_bucket()
@@ -1632,13 +1819,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if get and path == "/settings":
             return {"settings": read_settings(), "instructions": read_instructions(),
                     "isDefault": read_instructions().strip() == DEFAULT_INSTRUCTIONS.strip(),
-                    "models": MODELS, "efforts": EFFORTS, "notes": self._notes(), "scans": scans_summary()}
+                    "models": MODELS, "efforts": EFFORTS, "notes": self._notes(), "scans": scans_summary(),
+                    "assistants": [{"id": k, "name": v, "found": bool(find_assistant(k))}
+                                   for k, v in ASSISTANTS.items()],
+                    "geminiModels": gemini_models()}
         if post and path == "/settings":
             changes = {}
             if data.get("model") in MODELS:
                 changes["model"] = data["model"]
             if data.get("effort") in EFFORTS:
                 changes["effort"] = data["effort"]
+            if data.get("assistant") in ASSISTANTS:
+                changes["assistant"] = data["assistant"]
+            if isinstance(data.get("gemini_model"), str) and re.fullmatch(r"[A-Za-z0-9._-]{0,80}", data["gemini_model"]):
+                changes["gemini_model"] = data["gemini_model"]
             for flag in ("split_spreads", "auto_ask", "auto_pages"):
                 if isinstance(data.get(flag), bool):
                     changes[flag] = data[flag]
@@ -1826,6 +2020,7 @@ def main(argv=None):
             print(message)
         return 1
     tidy_scans()
+    shutil.rmtree(os.path.join(LOCAL_DIR, "gemini"), ignore_errors=True)     # scan copies left by an earlier run
     log("started on port %d" % port)
     try:
         if "--no-window" in argv:
@@ -1838,7 +2033,7 @@ def main(argv=None):
         pass
     finally:
         if CHAT:
-            CHAT.close()
+            CHAT.close(wait=True)
         server.shutdown()
         log("closed")
     return 0
