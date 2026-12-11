@@ -907,8 +907,8 @@ class Chat:
                         and read_settings().get("auto_pages"):
                     answer["fetching"] = wanted
                     self.auto_rounds += 1
-                elif asked_for:
-                    answer["wants"] = asked_for       # shown so the reviewer can send them by hand
+                elif wanted:
+                    answer["wants"] = wanted          # shown so the reviewer can send them by hand
                     wanted = []
                 else:
                     wanted = []
@@ -1048,7 +1048,10 @@ class Chat:
                 opened = SEEN.open_bucket()
                 token = (opened or {}).get("token") or SEEN.token
                 role = (opened or {}).get("role") if opened else SEEN.role
-                scans = self._scans(self.book, pages, token, role, read_settings())
+                try:
+                    scans = self._scans(self.book, pages, token, role, read_settings())
+                except SiteError as e:
+                    return self._pages_failed(pages, str(e))
                 with _lock:
                     self.sent_pages += [p for p in pages if p not in self.sent_pages]
                 self._touch(stage="Waiting for Claude")
@@ -1081,6 +1084,26 @@ class Chat:
             log("follow-up failed: %r" % (e,))
             self._kill()
             self._fail("Something went wrong preparing the follow-up (%s)." % type(e).__name__)
+
+    def _pages_failed(self, pages, why):
+        """Extra pages could not be fetched (a page number the book does not
+        have, the sign-in ended). Claude is still there and its answer so far
+        stands, so say what happened instead of ending the conversation."""
+        log("extra pages not fetched: %s" % why)
+        with _lock:
+            if self.turns and self.turns[-1]["role"] == "user":
+                self.turns.pop()             # the follow-up that never went
+            answer = next((t for t in reversed(self.turns) if t["role"] == "assistant"), None)
+            if answer is None:
+                return self._fail(why)
+            was_auto = bool(answer.pop("fetching", None))
+            answer["problem"] = why
+            if was_auto:
+                answer["wants"] = list(pages)
+            self.status, self.stage = "idle", ""
+            self.rev += 1
+        if was_auto:
+            save_answer(self, answer)        # it was held back for the fuller answer that is not coming
 
     def _kill(self):
         proc = self.proc

@@ -149,8 +149,15 @@
   function onScreenFindings() {
     const b = S.bucket, doc = siteDoc(), out = [];
     if (!b || !doc || !doc.body) return out;
+    // The site shows a clicked warning in a box of its own. Reading only that box
+    // (not the whole page) keeps a list of warnings elsewhere on the site from
+    // being mistaken for a click, and is quick on a large page.
     let text = "";
-    try { text = norm(doc.body.innerText); } catch (e) { return out; }
+    try {
+      const boxes = doc.querySelectorAll('.mr-warn-pop, [role="dialog"]');
+      if (!boxes.length) return out;
+      text = norm([...boxes].map((box) => box.innerText || box.textContent || "").join("\n"));
+    } catch (e) { return out; }
     b.findings.forEach((f) => {
       const t = norm(f.text), cut = t.slice(0, 70);
       if (cut.length >= 16 && text.includes(cut)) out.push(f.key);
@@ -386,6 +393,7 @@
             el("div", { class: "kept-label", text: "Remembered for this book" }),
             el("ul", {}, turn.notes.map((n) => el("li", { text: n }))),
           ]) : null,
+          turn.problem ? el("div", { class: "wants", text: turn.problem }) : null,
           turn.wants && turn.wants.length ? el("div", { class: "wants" }, [
             el("span", { text: "Claude wants " + (turn.wants.length > 1 ? "pages " : "page ") + turn.wants.join(", ") + ". " }),
             el("button", { text: "Send " + (turn.wants.length > 1 ? "them" : "it"), disabled: chat.status === "working", onclick: async () => {
