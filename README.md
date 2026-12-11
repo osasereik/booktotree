@@ -209,9 +209,16 @@ two facing pages is sent as two halves so small print stays readable.
   the scans). It cannot change anything there; you act on Claude's advice
   yourself, in the site.
 - Your sign-in is held in memory while the window is open and never written
-  to disk. Page scans fetched for a question are kept in
-  `%LOCALAPPDATA%\booktotree-review` for the session and cleared when the
-  window closes.
+  to disk.
+- A page scan is downloaded the first time a question needs it and saved in
+  `%LOCALAPPDATA%\booktotree-review\scans`. After that it is read from there,
+  in the same bucket or any other, also after the window has been closed and
+  opened again. Pages no question has needed are never downloaded. A saved
+  page not used for 30 days is deleted, the settings show how much is saved,
+  and "Delete the saved pages" there removes them all.
+- Claude decides from the page images. The records and any text on screen
+  only tell it where to look; it is told never to treat them as proof of what
+  the book prints.
 - What goes to Claude is what you used to paste by hand: the bucket and the
   page scans. To recognise a clicked warning, the panel reads the text on the
   site's screen; it does not click or type anything there.

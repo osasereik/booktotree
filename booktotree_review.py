@@ -25,6 +25,7 @@ double-page scans so the print stays readable.
 
 import base64
 import concurrent.futures
+import hashlib
 import http.client
 import http.server
 import io
@@ -49,7 +50,7 @@ PORT = 47651
 UI_DIR = os.path.join(HERE, "review_ui")
 # Your instructions for Claude, your settings and past answers (git-ignored).
 DATA_DIR = os.path.join(HERE, "review_assistant")
-# The window's own browser profile and the scans fetched this session.
+# The window's own browser profile and the page scans downloaded so far.
 LOCAL_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or HERE, "booktotree-review")
 
 SETTINGS_JSON = os.path.join(DATA_DIR, "settings.json")
@@ -68,6 +69,8 @@ NEED_PAGES = re.compile(r"(?im)^[ \t>*_-]*NEED[ \t]+PAGES?[*_]*[ \t]*:[*_]*[ \t]
 MAX_EDGE = 2000         # longest side of a scan sent to Claude, in pixels
 SPREAD_RATIO = 1.25     # wider than this is two book pages side by side
 SCAN_HOSTS = (".amazonaws.com",)
+SCAN_KEEP_DAYS = 30                 # a saved page scan not used for this long is deleted
+SCAN_KEEP_BYTES = 2 * 1024 ** 3     # past this much, the scans used longest ago go first
 NOTES_HEADING = "Notes for this book"
 NOTES_PER_ANSWER = 4     # notes kept from one answer
 NOTES_KEPT = 600         # notes kept for one book
@@ -85,6 +88,11 @@ person. Records that share a name sit in one bucket. Inside a bucket, rows with 
 the same group number are published as ONE person. The site raises warnings \
 where the resulting family tree looks wrong. The machine's reading is often \
 wrong, so the scans are the authority. Now and then the book itself is wrong.
+Work from the page images, always. The records, an "earlier machine reading" \
+and any transcript or other text copied from the screen are the machine's \
+output: use them to find where to look, never as proof of what the book \
+says. Quote only what you can read in an image you were sent. If the image \
+you need was not sent, ask for that page instead of deciding from the text.
 
 WHAT THE REVIEWER CAN DO ON THE SITE (use these words)
 - Change a row's group number: the same number joins rows as one person, a \
@@ -513,13 +521,40 @@ def scan_url(book, page, token, role):
     return url
 
 
+def scans_dir():
+    return os.path.join(LOCAL_DIR, "scans")
+
+
+def scan_path(book, page):
+    """Where the scan of one page is saved. The folder carries a short digest
+    of the book's full id, so two books with look-alike ids never share one."""
+    name = "%s-%s" % (re.sub(r"[^A-Za-z0-9_.-]", "_", book)[:60],
+                      hashlib.sha256(book.encode("utf-8")).hexdigest()[:10])
+    return os.path.join(scans_dir(), name, "%d.jpg" % page)
+
+
+def is_image(data):
+    return (data[:3] == b"\xff\xd8\xff" or data[:8] == b"\x89PNG\r\n\x1a\n" or data[:6] in (b"GIF87a", b"GIF89a")
+            or (data[:4] == b"RIFF" and data[8:12] == b"WEBP"))
+
+
 def fetch_scan(book, page, token, role):
-    """The full scan of one page, as bytes (kept for this session)."""
-    folder = os.path.join(LOCAL_DIR, "scans", re.sub(r"[^A-Za-z0-9_.-]", "_", book)[:80])
-    path = os.path.join(folder, "%d.jpg" % page)
-    if os.path.exists(path) and os.path.getsize(path) > 0:
+    """The full scan of one page, as bytes. A page is downloaded the first
+    time a question needs it and saved on this computer; after that, in this
+    bucket or any other, today or next week, the saved copy is read instead.
+    Nothing is downloaded ahead of need."""
+    path = scan_path(book, page)
+    try:
         with open(path, "rb") as f:
-            return f.read()
+            data = f.read()
+    except OSError:
+        data = b""
+    if data:
+        try:
+            os.utime(path)           # used just now: tidy_scans deletes by last use
+        except OSError:
+            pass
+        return data
     url = scan_url(book, page, token, role)
     headers = {}
     if url.startswith(SITE):
@@ -531,17 +566,75 @@ def fetch_scan(book, page, token, role):
         raise SiteError("Could not fetch the scan of page %d (%s)" % (page, getattr(e, "reason", e)))
     if not data:
         raise SiteError("The scan of page %d came back empty." % page)
-    try:
-        os.makedirs(folder, exist_ok=True)
-        with open(path, "wb") as f:
-            f.write(data)
-    except OSError:
-        pass
+    if is_image(data):               # anything else is not worth keeping: fetch it afresh next time
+        part = "%s.%d.part" % (path, threading.get_ident())
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(part, "wb") as f:
+                f.write(data)
+            os.replace(part, path)   # a half-written file is never taken for a scan
+        except OSError:
+            pass
     return data
 
 
+def saved_scans():
+    """[(last used, size, path)] of the page scans saved on this computer."""
+    out = []
+    for folder, _dirs, files in os.walk(scans_dir()):
+        for name in files:
+            path = os.path.join(folder, name)
+            try:
+                info = os.stat(path)
+            except OSError:
+                continue
+            out.append((info.st_mtime, info.st_size, path))
+    return out
+
+
+def scans_summary():
+    scans = [s for s in saved_scans() if s[2].endswith(".jpg")]
+    return {"pages": len(scans), "bytes": sum(size for _used, size, _path in scans)}
+
+
+def tidy_scans(now=None):
+    """Run when the window starts. Saved scans stay from one session to the
+    next; this deletes the ones not used for SCAN_KEEP_DAYS, then the ones
+    used longest ago while they add up to more than SCAN_KEEP_BYTES, and any
+    download that was cut short."""
+    now = time.time() if now is None else now
+    kept = []
+    for used, size, path in sorted(saved_scans()):
+        if not path.endswith(".jpg") or now - used > SCAN_KEEP_DAYS * 86400:
+            _remove(path)
+        else:
+            kept.append((used, size, path))
+    total = sum(size for _used, size, _path in kept)
+    for _used, size, path in kept:           # oldest first
+        if total <= SCAN_KEEP_BYTES:
+            break
+        _remove(path)
+        total -= size
+    try:
+        for name in os.listdir(scans_dir()):
+            try:
+                os.rmdir(os.path.join(scans_dir(), name))    # only goes if it is empty
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def _remove(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
 def clear_scans():
-    shutil.rmtree(os.path.join(LOCAL_DIR, "scans"), ignore_errors=True)
+    """Delete every saved page scan (the button in Settings)."""
+    shutil.rmtree(scans_dir(), ignore_errors=True)
 
 
 def media_type(data):
@@ -690,7 +783,8 @@ def pages_line(pages_sent):
     """What was attached, and how Claude can get more pages without the
     reviewer having to send them."""
     sent = ("PAGE SCANS attached above: %s. " % ", ".join("page %d" % p for p in pages_sent)
-            if pages_sent else "No page scans were attached. ")
+            if pages_sent else "No page scans were attached, so there is nothing yet to decide from: the "
+            "records alone do not show what the book prints. ")
     return sent + (
         "Page numbers are the site's scan numbers (the p.N on READ PAGE buttons); one scan usually holds two "
         "facing book pages, so an entry that runs over a page break continues on the next scan number. "
@@ -1478,7 +1572,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if get and path == "/settings":
             return {"settings": read_settings(), "instructions": read_instructions(),
                     "isDefault": read_instructions().strip() == DEFAULT_INSTRUCTIONS.strip(),
-                    "models": MODELS, "efforts": EFFORTS, "notes": self._notes()}
+                    "models": MODELS, "efforts": EFFORTS, "notes": self._notes(), "scans": scans_summary()}
         if post and path == "/settings":
             changes = {}
             if data.get("model") in MODELS:
@@ -1491,6 +1585,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if isinstance(data.get("panel_width"), (int, float)):
                 changes["panel_width"] = int(data["panel_width"])
             settings = save_settings(changes)
+            if data.get("clear_scans") is True:
+                clear_scans()
             if "instructions" in data:
                 save_instructions("" if data.get("reset") else str(data.get("instructions") or ""))
             notes = data.get("notes")
@@ -1498,7 +1594,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 save_notes(notes["book"], str(notes.get("text") or "").splitlines())
             return {"settings": settings, "instructions": read_instructions(),
                     "isDefault": read_instructions().strip() == DEFAULT_INSTRUCTIONS.strip(),
-                    "notes": self._notes()}
+                    "notes": self._notes(), "scans": scans_summary()}
         raise SiteError("Unknown request.")
 
     def _notes(self):
@@ -1667,7 +1763,7 @@ def main(argv=None):
         if sys.stdout:
             print(message)
         return 1
-    clear_scans()
+    tidy_scans()
     log("started on port %d" % port)
     try:
         if "--no-window" in argv:
@@ -1682,7 +1778,6 @@ def main(argv=None):
         if CHAT:
             CHAT.close()
         server.shutdown()
-        clear_scans()
         log("closed")
     return 0
 

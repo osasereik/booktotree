@@ -482,7 +482,19 @@
     $("set-instructions").value = reply.instructions;
     $("set-note").textContent = reply.isDefault ? "These are the built-in instructions." : "These are your own instructions.";
     showNotes(reply.notes);
+    showScans(reply.scans);
     $("view-main").hidden = true; $("view-settings").hidden = false;
+  }
+  function showScans(scans) {
+    const pages = scans ? scans.pages : 0;
+    const size = scans ? scans.bytes / 1048576 : 0;
+    $("set-scans").textContent = (pages ? pages + (pages === 1 ? " page, " : " pages, ") + (size < 10 ? size.toFixed(1) : Math.round(size)) + " MB. " : "None yet. ")
+      + "A page is downloaded the first time a question needs it and read from this computer after that, in any bucket. Pages not used for 30 days are deleted.";
+    $("set-scans-clear").disabled = !pages;
+  }
+  async function clearScans() {
+    const reply = await api("/settings", { clear_scans: true });
+    showScans(reply.scans);
   }
   function showNotes(notes) {
     S.notesBook = notes ? notes.book : "";
@@ -498,6 +510,7 @@
     S.settings = reply.settings;
     $("set-instructions").value = reply.instructions;
     showNotes(reply.notes);
+    showScans(reply.scans);
     $("set-note").textContent = "Saved. " + (reply.isDefault ? "Using the built-in instructions." : "Using your own instructions.") + " It applies from the next question.";
     $("model-tag").textContent = modelName();
   }
@@ -529,6 +542,7 @@
     $("set-back").onclick = closeSettings;
     $("set-save").onclick = () => saveSettings(false);
     $("set-reset").onclick = () => saveSettings(true);
+    $("set-scans-clear").onclick = () => clearScans().catch(() => {});
     $("followup").addEventListener("submit", async (e) => {
       e.preventDefault();
       const text = $("followup-text").value.trim();
