@@ -160,6 +160,16 @@ two facing pages is sent as two halves so small print stays readable.
   people it involves. No screenshots, no button to press. Clicking a warning
   that already has an answer shows that earlier answer instead of asking
   again (press **Ask again** for a fresh look).
+- **Every click on a ⚠ also brings up a "You clicked" box at the top of the
+  panel**, whatever else the panel is showing. The site's box lists every
+  warning on that person, and the panel's box lists the same ones, each with
+  its own **Ask** button for asking about that warning alone, and **Ask about
+  all** when there is more than one. It stays there after the site's box
+  shuts, until you click another ⚠, leave the bucket, or put it away with ✕.
+  It comes up for a warning you asked about before, for one clicked a second
+  time, and for one on a person this bucket does not list itself (someone
+  listed under another name, or in the site's "No name group"); such a
+  warning is asked about with its own pages.
 - If those pages do not settle it (a family list on the page before, an entry
   cut off at the bottom of a scan), Claude asks for the page it needs and the
   app fetches and sends it straight away, up to twice per question. The panel
@@ -169,7 +179,7 @@ two facing pages is sent as two halves so small print stays readable.
 - Both can be switched off in the settings ("Ask Claude as soon as I click a
   warning on the site", "Let Claude fetch the other pages it needs without
   asking me"). With the first off, clicking a warning ticks it and its pages
-  in the panel, ready for you to press Ask.
+  in the panel and shows the "You clicked" box, ready for you to press Ask.
 - Open a bucket in a merge review. The panel shows the bucket, the warnings
   the site raises on it, and the pages its records come from. Warnings that
   are still open are ticked, and so are the pages they name; a green dot marks
@@ -303,7 +313,7 @@ For a lead checking a first reviewer's work. On the site such a warning reads
   the book prints.
 - What goes to Claude (or Gemini, when it is chosen) is what you used to
   paste by hand: the bucket and the page scans. To recognise a clicked
-  warning, the panel reads the text on the site's screen; it does not click
+  warning, the panel reads the box the site opens for it; it does not click
   or type anything there.
 
 ## Files

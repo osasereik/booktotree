@@ -25,6 +25,10 @@
     asking: false,
     pastNotice: null,     // {keys, at}: a clicked warning that was answered before
     autoAsked: new Set(), // warning sets already asked about by a click in this bucket
+    clicked: null,        // {sig, who, items}: the warnings in the box last opened on the site
+    also: [],             // clicked warnings this bucket does not list itself, to be listed with it
+    tried: new Set(),     // clicked boxes the bucket has been read again for
+    switching: false,     // another bucket is being read
   };
 
   async function api(path, body) {
@@ -127,10 +131,11 @@
       const doc = siteDoc();
       if (doc && !doc.getElementById("app") && !retried) { retried = true; site.src = "/"; return; }   // a page that is not the console
       try { site.contentWindow.addEventListener("keydown", onKey); site.contentWindow.addEventListener("keydown", onReloadKey, true); } catch (e) {}
-      watchWarningClicks();
+      watchSite();
     });
     site.src = path;
     setInterval(() => {
+      watchSite(); syncClicked();          // in case a change to the site's page went unnoticed
       try {
         const where = site.contentWindow.location;
         if (where.origin === location.origin && !where.pathname.startsWith("/_assistant")) localStorage.setItem(LAST_PATH, where.pathname + where.search + where.hash);
@@ -213,54 +218,183 @@
   }
 
   // ------------------------------------------- warnings clicked on the site
-  // When a warning opens on the site (its popover), the panel recognises it by
-  // its text and asks Claude about it straight away, with its pages. Nothing on
-  // the site is changed: the panel only reads what is on screen.
+  // A click on a person's warning sign opens a box on the site that lists every
+  // warning on that person. The panel reads that box each time the site's page
+  // changes and shows the same warnings in a box of its own, each with an Ask
+  // button, for as long as you stay in the bucket. If Settings says so it also
+  // asks straight away. Nothing on the site is changed: the panel only reads
+  // what is on screen.
   const norm = (s) => String(s || "").toLowerCase().replace(/\s+/g, " ").trim();
-  function onScreenFindings() {
-    const b = S.bucket, doc = siteDoc(), out = [];
-    if (!b || !doc || !doc.body) return out;
-    // The site shows a clicked warning in a box of its own. Reading only that box
-    // (not the whole page) keeps a list of warnings elsewhere on the site from
-    // being mistaken for a click, and is quick on a large page.
-    let text = "";
+  const clean = (s) => String(s || "").replace(/\s+/g, " ").trim();
+  // The site keeps each warning in its box under the warning's own name.
+  function siteKey(node) {
     try {
-      const boxes = doc.querySelectorAll('.mr-warn-pop, [role="dialog"]');
-      if (!boxes.length) return out;
-      text = norm([...boxes].map((box) => box.innerText || box.textContent || "").join("\n"));
-    } catch (e) { return out; }
-    b.findings.forEach((f) => {
-      const t = norm(f.text), cut = t.slice(0, 70);
-      if (cut.length >= 16 && text.includes(cut)) out.push(f.key);
-    });
-    if (!out.length) {     // no text match: fall back on a warning title that only one open warning has
-      b.findings.filter((f) => !f.marked || f.reviewer).forEach((f) => {
-        const same = b.findings.filter((g) => (!g.marked || g.reviewer) && g.title === f.title);
-        if (same.length === 1 && f.title.length >= 8 && text.includes(norm(f.title))) out.push(f.key);
+      const name = Object.keys(node).find((k) => k.startsWith("__reactFiber$"));
+      const key = name && node[name] ? node[name].key : null;
+      return typeof key === "string" ? key : "";
+    } catch (e) { return ""; }
+  }
+  function pagesIn(node) {
+    const out = [];
+    try {
+      node.querySelectorAll(".mr-warn-page").forEach((b) => {
+        const m = /p\.\s*(\d+)/.exec(b.textContent || "");
+        if (m && !out.includes(+m[1])) out.push(+m[1]);
       });
-    }
+    } catch (e) {}
     return out;
   }
-  let watchedDoc = null;
-  function watchWarningClicks() {
+  // { who, items: [{ key, title, text, pages, marked }] } for the box that is open, or null.
+  function readPopup() {
     const doc = siteDoc();
-    if (!doc || doc === watchedDoc) return;
-    watchedDoc = doc;
-    let before = [];
-    doc.addEventListener("pointerdown", () => { before = onScreenFindings(); }, true);
-    doc.addEventListener("click", () => {
-      const was = before.slice();
-      [250, 800].forEach((ms) => setTimeout(() => warningsAppeared(was), ms));
-    }, true);
+    if (!doc || !doc.body) return null;
+    try {
+      const pops = doc.querySelectorAll(".mr-warn-pop");
+      if (!pops.length) return readDialogs(doc);
+      const pop = pops[pops.length - 1];
+      const head = pop.querySelector(".mr-warn-head span");
+      const who = clean(head ? head.textContent : (pop.getAttribute("aria-label") || "").replace(/^Problems with\s*/, "")).replace(/^[^\p{L}\p{N}(]+/u, "");
+      const items = [...pop.querySelectorAll(".mr-warn-item")].map((node) => {
+        const text = node.querySelector(".mr-warn-text"), title = node.querySelector(".mr-warn-title");
+        return { key: siteKey(node), title: clean(node.getAttribute("aria-label") || (title ? title.textContent : "")) || "Warning",
+          text: clean(text ? text.textContent : node.textContent).slice(0, 1500), pages: pagesIn(node), marked: node.classList.contains("is-checked") };
+      });
+      if (!items.length) {     // the site draws its box some new way: take the whole box as one warning
+        const text = clean(pop.innerText || pop.textContent);
+        if (text) items.push({ key: "", title: "Warning", text: text.slice(0, 1500), pages: pagesIn(pop), marked: false });
+      }
+      return items.length ? { who, items } : null;
+    } catch (e) { return null; }
   }
-  let lastAppeared = "";
-  function warningsAppeared(was) {
-    const now = onScreenFindings().filter((k) => !was.includes(k));
-    if (!now.length) return;
-    const sig = S.bucketId + "|" + now.slice().sort().join(",");
-    if (sig === lastAppeared) return;        // the second look found the same thing
-    lastAppeared = sig;
-    askFindings(now, true);
+  // No box of that kind: a dialog that carries the text of one of this bucket's
+  // warnings still counts, so a change to the site's page does not stop this.
+  function readDialogs(doc) {
+    const b = S.bucket;
+    if (!b) return null;
+    const boxes = doc.querySelectorAll('[role="dialog"]');
+    if (!boxes.length) return null;
+    const text = norm([...boxes].map((box) => box.innerText || box.textContent || "").join("\n"));
+    let found = b.findings.filter((f) => { const cut = norm(f.text).slice(0, 70); return cut.length >= 16 && text.includes(cut); });
+    if (!found.length) {     // no text match: fall back on a warning title that only one open warning has
+      const open = b.findings.filter((f) => !f.marked || f.reviewer);
+      found = open.filter((f) => f.title.length >= 8 && text.includes(norm(f.title)) && open.filter((g) => g.title === f.title).length === 1);
+    }
+    return found.length ? { who: "", items: found.map((f) => ({ key: f.key, title: f.title, text: f.text, pages: [], marked: f.marked })) } : null;
+  }
+  // The panel's own entry for a warning read off the site, when this bucket lists it.
+  function findingFor(item) {
+    const b = S.bucket;
+    if (!b) return null;
+    const named = item.key ? b.findings.find((f) => f.key === item.key) : null;
+    if (named) return named;
+    const text = norm(item.text);
+    if (text.length < 8) return null;
+    const same = b.findings.filter((f) => norm(f.text) === text);
+    if (same.length) return same.find((f) => f.title === item.title) || same[0];
+    const part = b.findings.filter((f) => { const cut = norm(f.text).slice(0, 70); return cut.length >= 16 && text.includes(cut); });
+    return part.length === 1 ? part[0] : null;
+  }
+
+  let watchedDoc = null, lookTimer = null;
+  function lookSoon() { if (!lookTimer) lookTimer = setTimeout(() => { lookTimer = null; syncClicked(); }, 80); }
+  function watchSite() {
+    const doc = siteDoc();
+    if (!doc || !doc.body || doc === watchedDoc) return;
+    watchedDoc = doc;
+    try {                    // told of every change to the site's page, however the box was opened
+      const Observer = site.contentWindow.MutationObserver || MutationObserver;
+      new Observer(lookSoon).observe(doc.body, { childList: true, subtree: true });
+    } catch (e) {}
+    doc.addEventListener("click", () => [120, 500, 1200].forEach((ms) => setTimeout(syncClicked, ms)), true);
+    lookSoon();
+  }
+  let boxSig = "";           // what the site's warning box held at the last look; "" when it is shut
+  function forgetClicked() { S.clicked = null; S.also = []; S.tried = new Set(); boxSig = ""; }
+  function syncClicked() {
+    if (S.switching) return;                 // another bucket is being read: looked at again once it is in
+    const pop = readPopup();
+    if (!pop) { boxSig = ""; return; }       // shut: what was clicked last stays in the panel
+    const sig = S.bucketId + "\n" + pop.who + "\n" + pop.items.map((i) => i.key || norm(i.text).slice(0, 80)).join("\n");
+    const opened = sig !== boxSig;
+    boxSig = sig;
+    const detail = JSON.stringify(pop.items);
+    if (!opened) {                           // still open: keep up with a warning answered meanwhile
+      if (S.clicked && S.clicked.sig === sig && S.clicked.detail !== detail) { S.clicked.items = pop.items; S.clicked.detail = detail; renderClicked(); }
+      return;
+    }
+    const c = S.clicked = { sig, who: pop.who, items: pop.items, detail };
+    S.pastNotice = null;
+    if (document.body.classList.contains("collapsed")) setCollapsed(false);
+    if ($("view-main").hidden) showView("main");
+    renderClicked();
+    warningOpened(c);
+  }
+  async function warningOpened(c) {
+    try { await refresh(); } catch (e) {}    // the site may have opened another bucket a moment ago
+    if (S.clicked !== c) return;
+    if (S.bucket && !S.tried.has(c.sig) && c.items.some((i) => !findingFor(i))) {
+      // Not in the panel's list for this bucket (a person listed under another
+      // name, or a list read before the last change): read it again, asking
+      // for these warnings by name.
+      S.tried.add(c.sig);
+      c.items.forEach((i) => { if (i.key && !S.also.includes(i.key)) S.also.push(i.key); });
+      S.also = S.also.slice(-20);
+      await loadBucket(true, true);
+      if (S.clicked !== c) return;
+    }
+    renderClicked();
+    const keys = c.items.map(findingFor).filter(Boolean).map((f) => f.key);
+    if (keys.length) askFindings(keys, true);
+  }
+  // Ask about warnings in the clicked box: one of them, or all.
+  function askClicked(items) {
+    const b = S.bucket, c = S.clicked, max = (S.ctx && S.ctx.maxPages) || 10;
+    const found = items.map(findingFor);
+    if (b && found.every(Boolean)) { askFindings(found.map((f) => f.key), false); return; }
+    // The panel has no entry of its own for it (or no bucket is open): ask from what the site shows.
+    const pages = [];
+    items.forEach((item, n) => (found[n] ? found[n].pages.concat(found[n].morePages || []) : item.pages).forEach((p) => { if (!pages.includes(p)) pages.push(p); }));
+    const keys = found.filter(Boolean).map((f) => f.key), many = items.length > 1;
+    const question = "I clicked " + (many ? "these warnings" : "this warning") + " on the site" + (c && c.who ? ", raised on " + c.who : "") + ":\n"
+      + items.map((item) => "[" + item.title + "] " + item.text).join("\n")
+      + "\nRead the scans and tell me what to do about " + (many ? "each of them" : "it") + ".";
+    if (b) { S.ticks.findings = new Set(keys); S.ticks.pages = new Set(pages.slice(0, max)); S.ticks.touched = true; }
+    S.pastNotice = null;
+    sendAsk({ bucket: b ? { book: b.book, key: b.key } : null, findings: keys, pages: pages.slice(0, max).sort((x, y) => x - y), question, selection: "", screen: "" }, true);
+  }
+  function renderClicked() {
+    const box = $("clicked"), c = S.clicked, b = S.bucket;
+    box.textContent = "";
+    box.hidden = !c;
+    if (!c) return;
+    const ready = !!(S.ctx && S.ctx.ready), working = !!(S.chat && S.chat.status === "working");
+    const last = b && chatIsAbout(b) && S.lastAsk ? S.lastAsk.findings || [] : null;
+    const state = (keys) => (last && keys.length && sameKeys(last, keys) ? (working ? "busy" : "again") : "");
+    const all = c.items.map(findingFor), allKeys = all.every(Boolean) ? all.map((f) => f.key) : [];
+    box.append(el("div", { class: "clicked-head" }, [
+      el("span", { class: "clicked-label", text: "You clicked", title: c.items.length > 1 ? "The warnings in the box you last opened on the site" : "The warning you last opened on the site" }),
+      c.who ? el("b", { text: c.who, title: c.who }) : null,
+      el("span", { class: "spacer" }),
+      c.items.length > 1 ? el("button", { class: "clicked-all", text: state(allKeys) === "busy" ? "Asking\u2026" : "Ask about all " + c.items.length, disabled: S.asking || !ready || state(allKeys) === "busy",
+        title: "Ask " + ai() + " about every warning in this box together", onclick: () => askClicked(c.items) }) : null,
+      el("button", { class: "icon clicked-away", text: "\u2715", title: "Put this away. It comes back the next time you click a warning.", onclick: () => { S.clicked = null; renderClicked(); } }),
+    ]));
+    c.items.forEach((item, n) => {
+      const f = all[n], pages = f ? f.pages : item.pages, is = state(f ? [f.key] : []);
+      const past = f && b ? (b.past || []).find((p) => (p.findings || []).includes(f.key)) : null;
+      const meta = [pages.length ? "Pages " + pages.join(", ") : "",
+        f && f.reviewer ? "marked correct by " + (f.answeredBy || "the earlier reviewer") + " \u00B7 to check" : (f ? f.marked : item.marked) ? "already answered" : "",
+        past ? "asked before, " + past.at : ""].filter(Boolean).join(" \u00B7 ");
+      box.append(el("div", { class: "clicked-item" }, [
+        el("div", {}, [
+          el("div", { class: "f-title", text: item.title }),
+          el("div", { class: "f-text", text: item.text, title: item.text }),
+          meta ? el("div", { class: "f-meta", text: meta }) : null,
+        ]),
+        el("button", { class: "primary", text: is === "busy" ? "Asking\u2026" : is === "again" ? "Ask again" : "Ask " + ai(), disabled: S.asking || !ready || is === "busy",
+          title: ready ? "Ask " + ai() + " about just this warning, with its pages" : ai() + " is not set up on this computer", onclick: () => askClicked([item]) }),
+      ]));
+    });
   }
 
   function sameKeys(a, b) { return a.length === b.length && a.every((k) => b.includes(k)); }
@@ -298,7 +432,7 @@
     if (!b) return;
     let open = b.findings.filter((f) => !f.marked && !f.informational && f.direct);
     if (!open.length) open = b.findings.filter((f) => !f.marked && !f.informational);
-    open.slice(0, 4).forEach((f) => t.findings.add(f.key));
+    open.filter((f) => !f.outside).slice(0, 4).forEach((f) => t.findings.add(f.key));
     // What the earlier reviewer marked correct is there to be checked too.
     b.findings.filter((f) => f.reviewer && !f.informational).slice(0, 4).forEach((f) => t.findings.add(f.key));
     defaultPages();
@@ -326,6 +460,7 @@
   function renderContext() {
     const box = $("ctx-scroll"), foot = $("ctx-foot"), b = S.bucket, t = S.ticks, max = (S.ctx && S.ctx.maxPages) || 10;
     const old = $("note");
+    renderClicked();
     const typing = old && document.activeElement === old ? [old.selectionStart, old.selectionEnd] : null;
     if (old) S.note = old.value;
     box.textContent = ""; foot.textContent = "";
@@ -365,7 +500,7 @@
             el("div", {}, [
               el("div", { class: "f-title", text: f.title }),
               el("div", { class: "f-text", text: f.text }),
-              el("div", { class: "f-meta", text: [f.pages.length ? "Pages " + f.pages.join(", ") : "", answered || (f.marked ? "already marked" : ""), f.informational ? "for information" : "", !f.direct ? "raised on a related person" : ""].filter(Boolean).join(" · ") }),
+              el("div", { class: "f-meta", text: [f.pages.length ? "Pages " + f.pages.join(", ") : "", answered || (f.marked ? "already marked" : ""), f.informational ? "for information" : "", f.outside ? "clicked on the site, raised outside this bucket" : !f.direct ? "raised on a related person" : ""].filter(Boolean).join(" · ") }),
             ]),
             el("button", { class: "f-ask", text: "Ask", title: "Ask " + ai() + " about just this warning, with its pages", disabled: !(S.ctx && S.ctx.ready),
               onclick: (e) => { e.preventDefault(); e.stopPropagation(); askFindings([f.key], false); } }),
@@ -422,11 +557,12 @@
     }
   }
 
-  async function loadBucket(keepTicks) {
+  async function loadBucket(keepTicks, fresh) {
     S.bucketLoading = !S.bucket;
     if (S.bucketLoading) renderContext();
     try {
-      const reply = await api("/bucket");
+      const ask = S.also.map((k) => "also=" + encodeURIComponent(k)).concat(fresh ? ["fresh=1"] : []);
+      const reply = await api("/bucket" + (ask.length ? "?" + ask.join("&") : ""));
       S.bucketLoading = false;
       if (reply.error) { S.bucketError = reply.error; if (!keepTicks) S.bucket = null; renderContext(); return; }
       S.bucketError = "";
@@ -436,14 +572,10 @@
         S.ticks.findings.forEach((k) => { if (!keys.has(k)) S.ticks.findings.delete(k); });
       } else {
         defaultTicks();
-        S.pastNotice = null; S.autoAsked = new Set(); lastAppeared = "";
+        S.pastNotice = null; S.autoAsked = new Set();
         S.expanded = !(chatIsAbout(S.bucket) && S.chat.turns.length);
       }
       renderContext();
-      if (!keepTicks && S.bucket) {   // a warning already open when the bucket finished loading
-        const open = onScreenFindings();
-        if (open.length) warningsAppeared([]);
-      }
     } catch (e) { S.bucketLoading = false; S.bucketError = String(e.message || e); renderContext(); }
   }
 
@@ -798,32 +930,43 @@
   }
 
   // ------------------------------------------------------------ the loop
-  let lastBucketLoad = 0;
+  let lastBucketLoad = 0, reading = null;
+  // One look at what the app reports: who is signed in, which bucket is open,
+  // how the conversation stands. One at a time, whoever asks.
+  function refresh() {
+    if (!reading) reading = readContext().finally(() => { reading = null; });
+    return reading;
+  }
+  async function readContext() {
+    const ctx = await api("/context");
+    const shape = [ctx.signedIn, ctx.ready, ctx.book, ctx.assistant].join("|");
+    $("ai-name").textContent = chatAi();
+    if (ctx.assistant !== (S.ctx || {}).assistant) setTimeout(() => { $("model-tag").textContent = modelName(); }, 0);
+    const reshaped = shape !== S.ctxShape;
+    S.ctx = ctx; S.ctxShape = shape;
+    const sig = ctx.chat ? ctx.chat.id + ":" + ctx.chat.rev : "";
+    if (sig !== S.chatSig && !(S.chat && S.chat.status === "working")) setChat((await api("/chat")).chat);
+    $("banner").hidden = ctx.ready;
+    if (!ctx.ready) $("banner").textContent = ctx.assistant === "gemini"
+      ? "Google’s Antigravity program (agy) was not found on this computer. Install Antigravity and run “agy” once in a terminal to sign in with your Google account, or choose Claude in Settings."
+      : "Claude Code was not found on this computer. Install it, run “claude” once in a terminal to sign in, then reopen this window.";
+    const id = ctx.bucket ? ctx.bucket.book + "\n" + ctx.bucket.key + "\n" + ctx.bucket.at : "";
+    if (id !== S.bucketId) {
+      S.bucketId = id; S.bucketSeq = ctx.bucket ? ctx.bucket.seq : -1; lastBucketLoad = Date.now();
+      forgetClicked(); S.switching = true;
+      try { if (id) await loadBucket(false); else { S.bucket = null; renderContext(); } }
+      finally { S.switching = false; }
+      syncClicked();       // a warning already open when the bucket came in
+    } else if (ctx.bucket && ctx.bucket.seq !== S.bucketSeq && Date.now() - lastBucketLoad > 3000) {
+      S.bucketSeq = ctx.bucket.seq; lastBucketLoad = Date.now();
+      await loadBucket(true);      // the site read the bucket again: pick up what changed
+    } else if (S.bucket && JSON.stringify(ctx.viewed) !== JSON.stringify(S.bucket.viewed)) {
+      S.bucket.viewed = ctx.viewed; defaultPages(); renderContext();
+    } else if (reshaped) renderContext();
+  }
   async function tick() {
-    try {
-      const ctx = await api("/context");
-      const shape = [ctx.signedIn, ctx.ready, ctx.book, ctx.assistant].join("|");
-      $("ai-name").textContent = chatAi();
-      if (ctx.assistant !== (S.ctx || {}).assistant) setTimeout(() => { $("model-tag").textContent = modelName(); }, 0);
-      const reshaped = shape !== S.ctxShape;
-      S.ctx = ctx; S.ctxShape = shape;
-      const sig = ctx.chat ? ctx.chat.id + ":" + ctx.chat.rev : "";
-      if (sig !== S.chatSig && !(S.chat && S.chat.status === "working")) setChat((await api("/chat")).chat);
-      $("banner").hidden = ctx.ready;
-      if (!ctx.ready) $("banner").textContent = ctx.assistant === "gemini"
-        ? "Google’s Antigravity program (agy) was not found on this computer. Install Antigravity and run “agy” once in a terminal to sign in with your Google account, or choose Claude in Settings."
-        : "Claude Code was not found on this computer. Install it, run “claude” once in a terminal to sign in, then reopen this window.";
-      const id = ctx.bucket ? ctx.bucket.book + "\n" + ctx.bucket.key + "\n" + ctx.bucket.at : "";
-      if (id !== S.bucketId) {
-        S.bucketId = id; S.bucketSeq = ctx.bucket ? ctx.bucket.seq : -1; lastBucketLoad = Date.now();
-        if (id) await loadBucket(false); else { S.bucket = null; renderContext(); }
-      } else if (ctx.bucket && ctx.bucket.seq !== S.bucketSeq && Date.now() - lastBucketLoad > 3000) {
-        S.bucketSeq = ctx.bucket.seq; lastBucketLoad = Date.now();
-        await loadBucket(true);      // the site read the bucket again: pick up what changed
-      } else if (S.bucket && JSON.stringify(ctx.viewed) !== JSON.stringify(S.bucket.viewed)) {
-        S.bucket.viewed = ctx.viewed; defaultPages(); renderContext();
-      } else if (reshaped) renderContext();
-    } catch (e) {
+    try { await refresh(); }
+    catch (e) {
       $("banner").hidden = false;
       $("banner").textContent = "The app behind this window has stopped. Close the window and start booktotree review again.";
     }

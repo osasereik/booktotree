@@ -521,11 +521,23 @@ def tree_check(book, token, role, fresh=False):
         return {}
 
 
-def bucket_findings(detail, report, earlier=None):
+def shown_in(person):
+    """The buckets the site lists a person in. Someone with two surnames is
+    listed in more than one."""
+    person = person or {}
+    shown = person.get("shownIn")
+    if isinstance(shown, list) and shown:
+        return shown
+    return [person["bucket"]] if person.get("bucket") else []
+
+
+def bucket_findings(detail, report, earlier=None, also=()):
     """The warnings that touch this bucket: open ones first, then the ones
     the earlier reviewer answered with the OK button (`earlier`, from
-    reviewer_answers), then the rest."""
+    reviewer_answers), then the rest. `also` names warnings to list as well
+    though they touch nobody here: the ones clicked on the site."""
     earlier = earlier or {}
+    also = {k for k in also or () if isinstance(k, str)}
     key = detail.get("key")
     ids = {r.get("id") for r in detail.get("records") or []}
     people = report.get("people") or {}
@@ -534,8 +546,11 @@ def bucket_findings(detail, report, earlier=None):
     for check in report.get("checks") or []:
         for f in check.get("findings") or []:
             involved = [p for p in f.get("people") or []]
-            here = [p for p in involved if p in ids or (people.get(p) or {}).get("bucket") == key]
-            if not here:
+            # The site hangs a warning on the people in "fix", and shows it
+            # in every bucket that lists one of them.
+            named = involved + [p for p in f.get("fix") or [] if p not in involved]
+            here = any(p in ids or (key is not None and key in shown_in(people.get(p))) for p in named)
+            if not here and f.get("key") not in also:
                 continue
             direct = any(p in ids for p in (f.get("fix") or []))
             mark = checked.get(f.get("key"))
@@ -557,9 +572,10 @@ def bucket_findings(detail, report, earlier=None):
                 "answeredAt": (earlier.get(f.get("key")) or {}).get("at") or "",
                 "direct": direct,
                 "informational": check.get("blocks") is False,
+                "outside": not here,
             })
     out.sort(key=lambda f: (0 if not f["marked"] else 1 if f["reviewer"] else 2, f["informational"],
-                            not f["direct"]))
+                            not f["direct"], f["outside"]))
     return out
 
 
@@ -579,14 +595,17 @@ def finding_pages(finding, bucket_pages=()):
     return out[:MAX_PAGES]
 
 
-def bucket_summary(opened):
-    """What the panel shows for the open bucket."""
+def bucket_summary(opened, also=(), fresh=False):
+    """What the panel shows for the open bucket. `also` names warnings
+    clicked on the site that are to be listed whatever bucket they belong
+    to; `fresh` reads the warning report again instead of a recent copy."""
     book, key, token, role = opened["book"], opened["key"], opened["token"], opened["role"]
     with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-        report = pool.submit(tree_check, book, token, role)
+        report = pool.submit(tree_check, book, token, role, fresh)
         detail = bucket_detail(book, key, token, role)
         report = report.result()
-        findings = bucket_findings(detail, report, reviewer_answers(report, book_record(book, token, role), role))
+        findings = bucket_findings(detail, report, reviewer_answers(report, book_record(book, token, role), role),
+                                   also)
     pages = sorted({r.get("page") for r in detail.get("records") or [] if isinstance(r.get("page"), int)})
     return {
         "book": book, "bookTitle": book_title(book, token, role), "key": key,
@@ -594,8 +613,9 @@ def bucket_summary(opened):
         "groups": len(detail.get("groups") or []), "pages": pages,
         "viewed": SEEN.pages_since(book, opened.get("at") or 0),
         "findings": [dict({k: f[k] for k in ("key", "title", "text", "pages", "marked", "direct", "informational",
-                                              "reviewer", "answeredBy", "okLabel")},
-                          morePages=finding_pages(f, pages)[len(f["pages"]):])
+                                              "reviewer", "answeredBy", "okLabel", "outside")},
+                          # a warning from outside the bucket is not read from the bucket's pages
+                          morePages=finding_pages(f, () if f["outside"] else pages)[len(f["pages"]):])
                      for f in findings],
         "at": opened.get("at"),
     }
@@ -841,6 +861,9 @@ def describe_bucket(summary, detail, findings, chosen, pages_sent, selection, qu
                     for p in f["people"][:12]))
             if f["modelReading"]:
                 lines.append("   An earlier machine reading: %s" % json.dumps(f["modelReading"], ensure_ascii=False))
+            if f.get("outside"):
+                lines.append("   The site does not raise this one on anyone in this bucket: the reviewer opened it "
+                             "on the site and asked about it from here. Its people and pages are the ones above.")
             if f.get("reviewer"):
                 lines.append("   ANSWERED BY THE EARLIER REVIEWER%s with the OK button, \"%s\". Check that answer "
                              "against the scans." % (" (%s)" % f["answeredBy"] if f.get("answeredBy") else "",
@@ -1333,12 +1356,14 @@ class Chat:
             self.book = book or None
             summary = detail = None
             findings, inferred = [], []
+            chosen = {k for k in request.get("findings") or [] if isinstance(k, str)}
             if opened:
                 self._touch(stage="Reading the bucket")
                 detail = bucket_detail(book, opened["key"], token, role)
                 report = tree_check(book, token, role, fresh=True)
                 findings = bucket_findings(detail, report,
-                                           reviewer_answers(report, book_record(book, token, role), role))
+                                           reviewer_answers(report, book_record(book, token, role), role),
+                                           also=chosen)
                 inferred = inferred_parents(detail, report)
                 summary = {"bookTitle": book_title(book, token, role), "key": opened["key"],
                            "name": detail.get("name") or opened["key"],
@@ -1346,7 +1371,6 @@ class Chat:
                 self._touch(about={"book": book, "key": opened["key"], "name": summary["name"],
                                    "bookTitle": summary["bookTitle"]})
             content = self._scans(book, pages, token, role, settings)
-            chosen = set(request.get("findings") or [])
             self.sent_pages = list(pages)
             self.finding_keys = [f["key"] for f in findings if f["key"] in chosen]
             self.asked = [f for f in findings if f["key"] in chosen]
@@ -2061,7 +2085,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             bucket = SEEN.open_bucket()
             if not bucket:
                 return {"bucket": None}
-            summary = bucket_summary(bucket)
+            summary = bucket_summary(bucket, [k for k in query.get("also", []) if k][:20],
+                                     fresh=query.get("fresh") == ["1"])
             summary["past"] = past_answers(bucket["book"], bucket["key"])
             return {"bucket": summary}
         if get and path == "/history":
