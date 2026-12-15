@@ -667,7 +667,7 @@ class App(tk.Tk):
         number("target_hours_per_week", "Target hours per week")
         heading("Grabbing books")
         switch("auto_claim", "Grab a free book automatically when I am not holding one")
-        switch("reviewer_fallback", "When no lead book is free, sign in as reviewer and grab a reviewer book")
+        switch("reviewer_fallback", "Keep a reviewer book too: sign in as reviewer and grab one when I hold none")
         number("min_book_individuals", "Smallest book to grab (individuals, 0 = any)")
         number("max_book_individuals", "Largest book to grab (individuals, 0 = any)")
         heading("Running")
@@ -969,8 +969,8 @@ class App(tk.Tk):
         body.pack()
         ttk.Label(body, justify="left", style="Muted.TLabel", text=(
             "Your sign-in for the reviewer role. It is used only to grab a book:\n"
-            "when you are not holding one and no lead book is free, it signs in\n"
-            "as reviewer, takes a reviewer book and signs out again.")).grid(
+            "when you are not holding one as reviewer, it signs in as reviewer,\n"
+            "takes a reviewer book and signs out again.")).grid(
             row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
         user_var = tk.StringVar(value=cfg.get("reviewer_username", ""))
         pass_var = tk.StringVar()
@@ -1254,8 +1254,8 @@ class App(tk.Tk):
         if role == (self.site.get("role") or read_cfg().get("role", "lead")):
             if any(h.get("role") == role for h in holds):
                 return
-        elif holds or not core.reviewer_sign_in():   # a reviewer book: only when holding nothing
-            return
+        elif any(h.get("role") == "reviewer" for h in holds) or not core.reviewer_sign_in():
+            return                                   # a reviewer book: only when holding none as reviewer
         self.feed_check("a %s book is free to take" % role)
 
     def feed_check(self, why):
@@ -1290,12 +1290,14 @@ class App(tk.Tk):
             self.health = "ok"
             self.last_msg = "Last check %s" % stamp
             grabbed = (payload or {}).get("grabbed")
+            every = (payload or {}).get("grabbed_all") or ([grabbed] if grabbed else [])
             notes = []
-            if grabbed:
-                self.last_msg += " - grabbed a book"
+            if every:
+                self.last_msg += " - grabbed a book" if len(every) == 1 else " - grabbed %d books" % len(every)
                 if core.flag("notify_on_grab"):
-                    notes.append(("booktotree grabbed a book for you", "%s\n%s individuals, as %s" % (
-                        grabbed["title"], "{:,}".format(grabbed["individuals"]), grabbed["role"])))
+                    for g in every:
+                        notes.append(("booktotree grabbed a book for you", "%s\n%s individuals, as %s" % (
+                            g["title"], "{:,}".format(g["individuals"]), g["role"])))
             notes += [(a["title"], a["message"]) for a in (payload or {}).get("alerts") or []]
             for i, (title, message) in enumerate(notes[:3]):   # one after another, not on top of each other
                 self.after(i * 6000, lambda t=title, m=message: self.notify(t, m))
@@ -1610,8 +1612,10 @@ class App(tk.Tk):
             child.destroy()
         holds = site.get("holds") or []
         main_role = site.get("role") or read_cfg().get("role", "lead")
-        self.grab_open = bool(site) and core.auto_claim_enabled() and not any(
-            h.get("role") == main_role for h in holds)
+        self.grab_open = bool(site) and core.auto_claim_enabled() and (
+            not any(h.get("role") == main_role for h in holds)
+            or (main_role == "lead" and not any(h.get("role") == "reviewer" for h in holds)
+                and bool(core.reviewer_sign_in())))
         if not holds:
             if not site:
                 title, small = "-", "This fills in at the first check."

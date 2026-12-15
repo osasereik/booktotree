@@ -75,9 +75,10 @@ version is moved there the first time it is needed.
   book to grab, counted in individuals (default 0 = no limit)
 - `reviewer_username` - your sign-in for the reviewer role (set it with the
   Reviewer sign-in button on the Settings tab). It is used only to grab a
-  book: when a lead is not holding a book and no lead book can be taken, it
-  signs in as reviewer, takes the free reviewer book with the most individuals
-  and signs out again. Everything else, counting included, uses the main
+  book: when a lead holds no book as reviewer and one is free, it signs in as
+  reviewer, takes the free reviewer book with the most individuals and signs
+  out again. It does this whether or not a lead book is held, so a lead keeps
+  one book of each kind. Everything else, counting included, uses the main
   sign-in
 - `reviewer_fallback` - grab a reviewer book that way (default true; does
   nothing until the reviewer details are saved)

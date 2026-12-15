@@ -43,10 +43,10 @@ Settings in config.json:
                              holding a book, grab the free book with the
                              most individuals (default true)
     reviewer_username        your sign-in for the reviewer role. It is used
-    reviewer_password        only to grab a book: when a lead is not holding
-                             a book and no lead book can be taken, the
-                             script signs in as reviewer, takes a free
-                             reviewer book and signs out again. Everything
+    reviewer_password        only to grab a book: when a lead holds no book
+                             as reviewer and one is free (whether or not a
+                             lead book is held), the script signs in as
+                             reviewer, takes it and signs out again. Everything
                              else, counting included, uses the main sign-in.
                              Set them in the window's Settings tab; the
                              password is kept in Windows Credential Manager.
@@ -966,6 +966,20 @@ def grab_as_reviewer():
         sign_out(token, "reviewer")
 
 
+def wants_reviewer_book(books, user, ids):
+    """True when a lead who holds a lead book should look for a reviewer book
+    as well: the reviewer sign-in is set up, none of my other sign-ins holds
+    a book, and the list shows a reviewer book free to take. Worked out from
+    the lead's own book list, so the reviewer sign-in is used only when there
+    is something to take."""
+    if not reviewer_sign_in():
+        return False
+    others = {i for i in ids if i} - {user.get("id")}
+    if any(is_holding(b, i) for b in books for i in others):
+        return False
+    return bool(free_books(books, user, "reviewer"))
+
+
 # ------------------------------------------------------- what the site says
 def read_status():
     """What the last check saved about the site (see site_check)."""
@@ -1355,25 +1369,36 @@ def backup_log(now):
 
 def run_once(username, password, role):
     """One check. Returns {"grabbed": the book taken for you, or None,
-    "alerts": things worth a notification, as [{"title", "message"}, ...]}."""
+    "grabbed_all": every book taken (a lead book and a reviewer book can be
+    taken in one check), "alerts": things worth a notification, as
+    [{"title", "message"}, ...]}."""
     token, user = sign_in(username, password, role)
     uid = user["id"]
     print("Signed in as %s (%s)" % (user.get("name") or username, role))
 
     books = fetch_books(token, role)
-
-    # Not holding anything: take a lead book, and only if none can be taken,
-    # sign in as reviewer for a moment and take a reviewer book instead.
-    grabbed = None
-    if auto_claim_enabled() and not any(is_holding(b, uid) for b in books):
-        grabbed = grab_free_book(books, user, token, role)
-        if not grabbed and role == "lead":
-            grabbed = grab_as_reviewer()
-        if grabbed:
-            books = fetch_books(token, role)
-    by_id = {b.get("id"): b for b in books}
     old_status = read_status()
-    ids = my_ids(user, books, old_status.get("my_ids") if old_status.get("user_id") == uid else ())
+    known_ids = old_status.get("my_ids") if old_status.get("user_id") == uid else ()
+
+    # Not holding anything under this sign-in: take a book. A lead also keeps
+    # a reviewer book: when the reviewer sign-in holds none, sign in as
+    # reviewer for a moment and take one, whether or not a lead book is held.
+    taken = []
+    if auto_claim_enabled():
+        holding = any(is_holding(b, uid) for b in books)
+        if not holding:
+            taken.append(grab_free_book(books, user, token, role))
+        if role == "lead":
+            if not holding and not taken[0]:
+                taken.append(grab_as_reviewer())  # nothing in hand and nothing to take as lead
+            elif wants_reviewer_book(books, user, my_ids(user, books, known_ids)):
+                taken.append(grab_as_reviewer())
+        taken = [t for t in taken if t]
+        if taken:
+            books = fetch_books(token, role)
+    grabbed = taken[0] if taken else None
+    by_id = {b.get("id"): b for b in books}
+    ids = my_ids(user, books, known_ids)
 
     # Books I have touched before, from my review history.
     # done_dates: the first time each book shows up in my history.
@@ -1491,7 +1516,7 @@ def run_once(username, password, role):
         print("Note: could not read the rest of the site's figures this time (%s)" % e)
 
     sign_out(token, role)
-    return {"grabbed": grabbed, "alerts": alerts}
+    return {"grabbed": grabbed, "grabbed_all": taken, "alerts": alerts}
 
 
 def main():
