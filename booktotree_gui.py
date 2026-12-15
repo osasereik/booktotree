@@ -3,7 +3,7 @@
 booktotree records counter - window version
 -------------------------------------------
 Shows your progress for today and for a week or a pay period (time done, time
-left, books done, the pace needed), every book you have worked on, and lets
+left, reviews done, the pace needed), every book you have worked on, and lets
 you change the settings and check the server on demand. It keeps checking on
 the timer for as long as it is running: closing the window leaves it running
 as an icon by the clock (right-click the icon to quit).
@@ -538,7 +538,7 @@ class App(tk.Tk):
         self.c_left = self._card(cards, "Time left", 0)
         self.c_pace = self._card(cards, "Needed a day", 1)
         self.c_names = self._card(cards, "Individuals done", 2)
-        self.c_books = self._card(cards, "Books done", 3)
+        self.c_books = self._card(cards, "Reviews done", 3)
         self.c_site = self._card(cards, "Recorded by the site", 4)
         for card in (self.c_left, self.c_pace, self.c_names, self.c_books, self.c_site):
             card[1].configure(wraplength=128, justify="left")   # five across: small print may take two lines
@@ -600,7 +600,7 @@ class App(tk.Tk):
         self.all_tree = self._tree(t, [
             ("title", "Book", 230, "w"), ("names", "Individuals", 85, "e"),
             ("status", "Status on site", 105, "center"), ("stage", "Stage", 120, "center"),
-            ("as", "Reviewed as", 90, "center"), ("date", "Date done", 90, "center"),
+            ("as", "Reviewed as", 90, "center"), ("date", "Last reviewed", 90, "center"),
             ("checked", "Last checked", 115, "center")])
 
     def _tree(self, parent, cols):
@@ -1379,13 +1379,10 @@ class App(tk.Tk):
         self.log = read_log()
         now = datetime.now()
         self.shown_day = now.strftime("%Y-%m-%d")
+        credits = core.credits_in(self.log)
         for kind, (span_of, _folder) in core.SPANS.items():
             current = span_of(now)
-            found = {current}
-            for e in self.log.values():
-                d = core.parse_when(e.get("done_at"))
-                if d:
-                    found.add(span_of(d))
+            found = {current} | {span_of(d) for d, _e, _r in credits}
             box = self.boxes[kind]
             shown = self.spans.get(kind, [])
             selected = box.current()
@@ -1455,8 +1452,8 @@ class App(tk.Tk):
         now = datetime.now()
         rate = core.get_setting("minutes_per_1000_names")
         target = core.target_minutes(period)
-        entries = core.entries_in(self.log, period)
-        names = sum(e.get("individuals", 0) for e in entries)
+        entries = core.credits_in(self.log, period)   # one for each review dated in it
+        names = sum(e.get("individuals", 0) for _d, e, _r in entries)
         done = names / 1000.0 * rate
         left = max(0.0, target - done)
         over = done - target if done > target > 0 else 0.0
@@ -1508,7 +1505,7 @@ class App(tk.Tk):
         self.c_names[0].configure(text="{:,}".format(names))
         self.c_names[1].configure(text=names_note)
         self.c_books[0].configure(text=str(len(entries)))
-        self.c_books[1].configure(text=(core.stage_counts(entries) or "%.2f hrs a book on average"
+        self.c_books[1].configure(text=(core.stage_counts(entries) or "%.2f hrs a review on average"
                                         % (done / 60 / len(entries))) if entries else "none yet")
         if not current:
             self.c_pace[0].configure(text="-")
@@ -1525,15 +1522,16 @@ class App(tk.Tk):
 
         tree = self.period_tree
         tree.delete(*tree.get_children())
-        for i, e in enumerate(entries):
+        for i, (d, e, r) in enumerate(entries):
             m = e.get("individuals", 0) / 1000.0 * rate
+            seconds = int(r.get("seconds") or 0)
             tree.insert("", "end", tags=("stripe",) if i % 2 else (), values=(
                 e.get("title"), "{:,}".format(e.get("individuals", 0)),
-                (e.get("done_at") or "")[:10], "%.1f" % m, "%.2f" % (m / 60), core.entry_stages(e),
-                fmt_spent(core.entry_seconds(e)) if core.entry_seconds(e) else "", "done"))
+                d.strftime("%Y-%m-%d"), "%.1f" % m, "%.2f" % (m / 60), r.get("stage") or "",
+                fmt_spent(seconds) if seconds else "", "done"))
         if current:
             for e in self.log.values():
-                if e.get("currently_working_on") and not e.get("done_at"):
+                if e.get("currently_working_on"):   # a book reviewed before counts again when reviewed again
                     m = e.get("individuals", 0) / 1000.0 * rate
                     tree.insert("", "end", tags=("progress",), values=(
                         e.get("title"), "{:,}".format(e.get("individuals", 0)), "",
@@ -1543,14 +1541,19 @@ class App(tk.Tk):
         tree = self.all_tree
         tree.delete(*tree.get_children())
         wanted = self.find_var.get().strip().lower()
-        rows = sorted(self.log.values(), key=lambda e: (e.get("done_at") or "9999"), reverse=True)
+        def last_review(e):   # a book reviewed again moves back to the top
+            credits = core.entry_credits(e)
+            return credits[-1][0].strftime("%Y-%m-%d %H:%M") if credits else ""
+
+        last = {id(e): last_review(e) for e in self.log.values()}
+        rows = sorted(self.log.values(), key=lambda e: (last[id(e)] or "9999"), reverse=True)
         shown = [e for e in rows if wanted in str(e.get("title", "")).lower()] if wanted else rows
         for i, e in enumerate(shown):
             status = "working on it" if e.get("currently_working_on") else (e.get("status") or "")
             tree.insert("", "end", tags=("stripe",) if i % 2 else (), values=(
                 e.get("title"), "{:,}".format(e.get("individuals", 0)), status,
                 core.entry_stages(e), core.entry_tiers(e),
-                (e.get("done_at") or "")[:10], e.get("last_checked", "")))
+                last[id(e)][:10], e.get("last_checked", "")))
         total = sum(e.get("individuals", 0) for e in shown)
         if wanted:
             text = "{} of {} books match, {:,} individuals".format(len(shown), len(rows), total)

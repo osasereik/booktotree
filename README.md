@@ -99,12 +99,18 @@ version is moved there the first time it is needed.
 ## What the figures mean
 
 - **Credited time** is the app's own sum: individuals in each book, at
-  `minutes_per_1000_names`. A book is credited once, on the date of your first
-  review of it. The site's official review-hours page is for admins only, so
-  the app cannot read it to compare.
+  `minutes_per_1000_names`. Every review is credited, on its own date: a book
+  reviewed at extraction and later at merge counts twice, each time on the day
+  of that review, and so does a book that was sent back and reviewed again.
+  This is how the site's leaderboard counts too. The site's official
+  review-hours page is for admins only, so the app cannot read it to compare.
+- **Reviews done** on the Progress tab, and the list under it, have one line
+  for each review in the chosen week or pay period, so a book can be there
+  more than once. A book you are holding is listed as in progress whether or
+  not you have reviewed it before.
 - **Stage** and **Reviewed as** come from your review history: extraction,
-  merge or tree, and lead or reviewer. A book reviewed at two stages lists
-  both (and is still credited once).
+  merge or tree, and lead or reviewer. On the All books tab a book reviewed at
+  two stages lists both, with the date of its latest review.
 - **On the site** is the site's own timer for each review. It only runs while
   the book's tab is in front, so it is a rough figure and usually well under
   the credited time. It is shown for interest; nothing is credited from it.
@@ -113,7 +119,7 @@ version is moved there the first time it is needed.
   it. The site only gives back the latest 500 reviews, so weeks from before
   the app started keeping these have none.
 - **Place** is your position on the site's leaderboard, which counts reviews:
-  a book counts once for each stage it is reviewed at.
+  a book counts each time it is reviewed.
 
 ## Output
 

@@ -14,9 +14,10 @@ number and save; the new value is picked up after the next check, no restart.
 Outputs (next to this script):
     records_log.csv   one row per book you have worked on, with a TOTAL row
     records_log.json  the same data, used to remember books between runs
-    weeks/            one file per week (Monday-Sunday) listing the books done
-                      in it, with minutes and hours credited and how much is
-                      left to reach the target
+    weeks/            one file per week (Monday-Sunday) listing the reviews
+                      done in it (a book counts each time it is reviewed),
+                      with minutes and hours credited and how much is left to
+                      reach the target
     periods/          the same, one file per pay period (1st-15th, 16th-end
                       of month)
     period_summary.txt  the current week's and period's totals at a glance
@@ -529,14 +530,15 @@ def target_minutes(span):
     return get_setting("target_hours_per_week") * 60 * span_weekdays(span) / 5.0
 
 
-def entries_in(log, span):
-    """The books credited inside a (start, end) span, oldest first."""
+def credits_in(log, span=None):
+    """What is credited inside a (start, end) span, oldest first, or in the
+    whole log: one (time, book, review) for each review dated in it."""
     out = []
     for e in log.values():
-        d = parse_when(e.get("done_at"))
-        if d and span[0] <= d.strftime("%Y-%m-%d") <= span[1]:
-            out.append(e)
-    out.sort(key=lambda e: e.get("done_at") or "")
+        for d, r in entry_credits(e):
+            if span is None or span[0] <= d.strftime("%Y-%m-%d") <= span[1]:
+                out.append((d, e, r))
+    out.sort(key=lambda c: c[0])
     return out
 
 
@@ -547,10 +549,10 @@ def pace(log, span, now):
     target = target_minutes(span)
     today = now.strftime("%Y-%m-%d")
     done = today_done = 0.0
-    for e in entries_in(log, span):
+    for d, e, _review in credits_in(log, span):
         m = e.get("individuals", 0) / 1000.0 * rate
         done += m
-        if parse_when(e.get("done_at")).strftime("%Y-%m-%d") == today:
+        if d.strftime("%Y-%m-%d") == today:
             today_done += m
     left = max(0.0, target - done)
 
@@ -601,6 +603,28 @@ def entry_reviews(entry):
     return sorted((k, v) for k, v in reviews.items() if isinstance(v, dict))
 
 
+def entry_credits(entry):
+    """Each time this book counts, oldest first, as (time, review) pairs: once
+    for every review of it, on the day of that review. So a book reviewed at
+    two stages, or reviewed again after it was sent back, counts each time,
+    which is also how the site's leaderboard counts. A first review from
+    before the reviews were kept is known only by its date, "done_at", and
+    counts on that date."""
+    out = []
+    for at, review in entry_reviews(entry):
+        d = parse_when(at)
+        if d:
+            out.append((d, review))
+    out.sort(key=lambda c: c[0])
+    first = parse_when(entry.get("done_at"))
+    # "done_at" is normally the first kept review itself, to the minute. A
+    # day's margin, so that a change of time zone cannot make it look like
+    # a review of its own.
+    if first and (not out or first < out[0][0] - timedelta(days=1)):
+        out.insert(0, (first, {}))
+    return out
+
+
 def entry_stages(entry):
     """'extraction, merge': the stages I reviewed this book at."""
     found = {r.get("stage") for _at, r in entry_reviews(entry)}
@@ -637,13 +661,14 @@ def site_seconds(log, start, end):
     return total
 
 
-def stage_counts(entries):
-    """'2 extraction, 1 merge' for a list of books; '' when nothing is known."""
+def stage_counts(credits):
+    """'2 extraction, 1 merge' for a list of credits (as credits_in gives
+    them); '' when nothing is known."""
     counts = {}
-    for e in entries:
-        for s in entry_stages(e).split(", "):
-            if s:
-                counts[s] = counts.get(s, 0) + 1
+    for _when, _entry, review in credits:
+        s = review.get("stage")
+        if s:
+            counts[s] = counts.get(s, 0) + 1
     order = [s for s in STAGES if s in counts] + sorted(s for s in counts if s not in STAGES)
     return ", ".join("%d %s" % (counts[s], s) for s in order)
 
@@ -653,12 +678,11 @@ def write_period_files(log, now):
     current week and period."""
     rate = get_setting("minutes_per_1000_names")
     lines = []
+    credits = credits_in(log)
     for kind, (span_of, folder) in SPANS.items():
         groups = {}
-        for e in log.values():
-            d = parse_when(e.get("done_at"))
-            if d:
-                groups.setdefault(span_of(d), []).append(e)
+        for credit in credits:   # oldest first, so each group is too
+            groups.setdefault(span_of(credit[0]), []).append(credit)
         current = span_of(now)
         groups.setdefault(current, [])
 
@@ -666,8 +690,7 @@ def write_period_files(log, now):
         for span, entries in groups.items():
             start, end = span
             target_min = target_minutes(span)
-            entries.sort(key=lambda e: e.get("done_at") or "")
-            names = sum(e.get("individuals", 0) for e in entries)
+            names = sum(e.get("individuals", 0) for _d, e, _r in entries)
             done_min = names / 1000.0 * rate
             left_min = max(0.0, target_min - done_min)
             names_left = int(round(left_min / rate * 1000))
@@ -677,15 +700,15 @@ def write_period_files(log, now):
                 w = csv.writer(f)
                 w.writerow(["Book ID", "Title", "Individuals", "Date done", "Minutes credited", "Hours credited",
                             "Stage", "Reviewed as", "Outcome", "Minutes on the site"])
-                for e in entries:
+                for d, e, r in entries:   # one row for each review
                     m = e.get("individuals", 0) / 1000.0 * rate
                     w.writerow([e.get("book_id"), e.get("title"), e.get("individuals"),
-                                (e.get("done_at") or "")[:10], round(m, 1), round(m / 60.0, 2),
-                                entry_stages(e), entry_tiers(e), entry_outcome(e),
-                                round(entry_seconds(e) / 60.0, 1)])
+                                d.strftime("%Y-%m-%d"), round(m, 1), round(m / 60.0, 2),
+                                r.get("stage") or "", r.get("tier") or "", r.get("outcome") or "",
+                                round(int(r.get("seconds") or 0) / 60.0, 1)])
                 w.writerow([])
                 w.writerow(["", kind.capitalize(), "%s to %s" % (start, end)])
-                w.writerow(["", "Books done", len(entries)])
+                w.writerow(["", "Reviews done", len(entries)])
                 w.writerow(["", "Individuals", names])
                 w.writerow(["", "Minutes done", round(done_min, 1)])
                 w.writerow(["", "Hours done", round(done_min / 60.0, 2)])
@@ -700,7 +723,7 @@ def write_period_files(log, now):
             if span == current:
                 lines += [
                     "%s %s to %s" % (kind.capitalize(), start, end),
-                    "  Books done:   %d (%d individuals)" % (len(entries), names),
+                    "  Reviews done: %d (%d individuals)" % (len(entries), names),
                     "  Time done:    %s" % fmt_time(done_min),
                     "  Target:       %s" % fmt_time(target_min),
                     "  Time left:    %s  = about %d more individuals" % (fmt_time(left_min), names_left),
@@ -713,7 +736,7 @@ def write_period_files(log, now):
                     lines.append("  On the site:  %s by the site's own timer" % fmt_time(on_site / 60.0))
 
     for e in log.values():
-        if e.get("currently_working_on") and not e.get("done_at"):
+        if e.get("currently_working_on"):   # also a book reviewed before: its next review counts
             m = e.get("individuals", 0) / 1000.0 * rate
             lines.append("In progress (not counted yet): %s, %d individuals, worth %s"
                          % (e.get("title"), e.get("individuals", 0), fmt_time(m)))
@@ -1353,9 +1376,9 @@ def run_once(username, password, role):
     ids = my_ids(user, books, old_status.get("my_ids") if old_status.get("user_id") == uid else ())
 
     # Books I have touched before, from my review history.
-    # done_dates: the first time each book shows up in my history, which
-    # decides the period the book is credited to (each book is credited once).
+    # done_dates: the first time each book shows up in my history.
     # reviews: what the history says about each review (stage, outcome, time).
+    # Every review is credited on its own date (see entry_credits).
     history_ids = set()
     done_dates = {}
     reviews = {}
@@ -1409,7 +1432,12 @@ def run_once(username, password, role):
             "last_checked": now,
         })
         if bid in done_dates:
-            entry["done_at"] = done_dates[bid].strftime("%Y-%m-%d %H:%M")
+            # The site only gives back the latest 500 reviews: once a book's
+            # first review has dropped out of them, a later one must not
+            # take its place.
+            first = done_dates[bid].strftime("%Y-%m-%d %H:%M")
+            if not entry.get("done_at") or first < entry["done_at"]:
+                entry["done_at"] = first
         if bid in reviews:
             if not isinstance(entry.get("reviews"), dict):
                 entry["reviews"] = {}
