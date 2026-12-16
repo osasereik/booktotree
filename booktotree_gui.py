@@ -547,7 +547,8 @@ class App(tk.Tk):
         self.period_tree = self._tree(t, [
             ("title", "Book", 230, "w"), ("names", "Individuals", 85, "e"),
             ("date", "Date done", 90, "center"), ("min", "Minutes", 70, "e"),
-            ("hrs", "Hours", 60, "e"), ("stage", "Stage", 120, "center"),
+            ("hrs", "Hours", 60, "e"), ("stage", "Stage", 90, "center"),
+            ("as", "Reviewed as", 90, "center"),
             ("site", "On the site", 80, "e"), ("state", "", 85, "center")])
         self.period_tree.tag_configure("progress", foreground=INK2)
 
@@ -1530,14 +1531,18 @@ class App(tk.Tk):
             tree.insert("", "end", tags=("stripe",) if i % 2 else (), values=(
                 e.get("title"), "{:,}".format(e.get("individuals", 0)),
                 d.strftime("%Y-%m-%d"), "%.1f" % m, "%.2f" % (m / 60), r.get("stage") or "",
+                r.get("tier") or "",                # lead or reviewer, from the review history
                 fmt_spent(seconds) if seconds else "", "done"))
         if current:
+            # A book in hand is held as lead or as reviewer: the site's list of holds says which.
+            held_as = {str(h.get("book_id")): h.get("role") or "" for h in self.site.get("holds") or []}
             for e in self.log.values():
                 if e.get("currently_working_on"):   # a book reviewed before counts again when reviewed again
                     m = e.get("individuals", 0) / 1000.0 * rate
                     tree.insert("", "end", tags=("progress",), values=(
                         e.get("title"), "{:,}".format(e.get("individuals", 0)), "",
-                        "%.1f" % m, "%.2f" % (m / 60), "", "", "in progress"))
+                        "%.1f" % m, "%.2f" % (m / 60), "", held_as.get(str(e.get("book_id")), ""),
+                        "", "in progress"))
 
     def show_all(self):
         tree = self.all_tree

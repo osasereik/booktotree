@@ -110,8 +110,10 @@ version is moved there the first time it is needed.
   more than once. A book you are holding is listed as in progress whether or
   not you have reviewed it before.
 - **Stage** and **Reviewed as** come from your review history: extraction,
-  merge or tree, and lead or reviewer. On the All books tab a book reviewed at
-  two stages lists both, with the date of its latest review.
+  merge or tree, and lead or reviewer. The list on the Progress tab shows both
+  for each review, and for a book in progress whether you hold it as lead or
+  as reviewer. On the All books tab a book reviewed at two stages lists both,
+  with the date of its latest review.
 - **On the site** is the site's own timer for each review. It only runs while
   the book's tab is in front, so it is a rough figure and usually well under
   the credited time. It is shown for interest; nothing is credited from it.
