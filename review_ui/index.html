@@ -100,7 +100,7 @@
         <h2>Page scans saved on this computer</h2>
         <p class="hint" id="set-scans"></p>
         <div class="buttons"><button id="set-scans-clear">Delete the saved pages</button></div>
-        <p class="hint">Claude answers through the Claude Code sign-in on this computer; Gemini answers through Google's Antigravity program and the Google account signed in there. Whichever you choose is sent the bucket's records, its warnings and the page scans you tick, and any further pages it asks for. The panel only reads from the Review Console; it cannot change anything there.</p>
+        <p class="hint" id="set-sent">Claude answers through the Claude Code sign-in on this computer; Gemini answers through Google's Antigravity program and the Google account signed in there. Whichever you choose is sent the bucket's records, its warnings and the page scans you tick, and any further pages it asks for. The panel only reads from the Review Console; it cannot change anything there.</p>
       </div>
     </section>
   </aside>
@@ -108,6 +108,7 @@
   <div id="drag-cover" hidden></div>
 </div>
 <script>window.ASSISTANT_KEY = "__KEY__";</script>
+<script>window.ASSISTANT_WORDS = __WORDS__;</script>
 <script src="/_assistant/static/panel.js"></script>
 </body>
 </html>

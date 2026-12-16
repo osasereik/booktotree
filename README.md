@@ -333,3 +333,67 @@ For a lead checking a first reviewer's work. On the site such a warning reads
   notes kept for each book (`book_notes/`), and the earlier reviewer's wrong
   answers (`wrong_answers/`, one folder per book: `report.html`, the page
   copies and `cases.json`).
+
+# booktotree tree review window (tree review with Claude or Gemini beside it)
+
+A third app, for the last check of a book: tree review, where you go through
+the family tree person by person. It is the review window above looking at a
+person where that one looks at a bucket: the same pass-through, the same
+panel, the same assistants.
+
+## Run
+
+- `python booktotree_tree.py` (or double-click `booktotree_tree.bat`)
+- Sign in to the Review Console in the window and open a book from the Tree
+  review tab. The window keeps its own sign-in, separate from your browser
+  and from the review window, and both windows can be open at once.
+
+It needs what the review window needs, and `booktotree_review.py` and
+`review_ui/` beside it. The first time it starts it takes the assistant and
+model you chose in the review window.
+
+## Using it
+
+- **Open a person and the panel follows.** It shows their name, sex, years,
+  how many records they are built from and how big their family is, the
+  warnings on them, and their pages.
+- **Click the ⚠ beside the name and the assistant starts on that warning**,
+  with the pages the warning names. Clicking a relative's ⚠ on the same page
+  lists that warning under "You clicked" without leaving the person.
+- **Ask about this person** with nothing ticked asks for the whole check: are
+  the records all this one person, are the facts, parents, spouses and
+  children what the pages print, and can "Person review done" be pressed.
+- The assistant is sent what the person's page shows: the facts as printed
+  and as sent to FamilySearch, the parents with brothers and sisters, the
+  spouses with marriages and children, who was left out, changes already made
+  on the person, the people listed under "Same person elsewhere?", the
+  person's own records on the pages you tick, and those page scans. Its
+  answer names the site's own controls ("split off…", "Same person — join…",
+  "Change X's father…", "Needs a fix…").
+- **First pass or lead pass.** The question says which one the book is in. On
+  the first pass a real mistake gets a note to paste into "Needs a fix…". On
+  the lead pass the first reviewer's answers are marked "to check", their
+  "Needs a fix" notes are shown with the warning, and an answer the page does
+  not bear out is kept under the flag button with a copy of the page, as in
+  the review window.
+- Everything else (follow-up questions, more pages, earlier answers, your own
+  instructions, Gemini) works as in the review window.
+
+## What it does and does not do
+
+- The same rules as the review window. The site's own traffic goes through
+  unchanged on `127.0.0.1:47652`, and the panel only reads: it cannot answer
+  a warning, mark a person, join, split, approve or reject. You press the
+  site's buttons yourself.
+- The page scans already downloaded and the notes kept for each book are
+  shared with the review window, so a page read in merge review is not
+  downloaded again. Settings, instructions and earlier answers are kept
+  apart.
+
+## Files
+
+- `booktotree_tree.py`, `booktotree_tree.bat` - the app. The panel is
+  `review_ui/`, shared with the review window.
+- `tree_assistant/` (not committed) - its settings, your own tree review
+  instructions (`instructions.txt`), past answers (`answers.jsonl`) and the
+  earlier reviewer's wrong answers (`wrong_answers/`).

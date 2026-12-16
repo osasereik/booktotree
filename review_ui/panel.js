@@ -8,6 +8,24 @@
   const site = $("site");
   const LAST_PATH = "b2tReview.lastPath", COLLAPSED = "b2tReview.collapsed", CTX_HEIGHT = "b2tReview.contextHeight";
   const SHOWN_CHIPS = 16;
+  // The words for what is open on the site. The tree review window shows a
+  // person where this one shows a bucket, and sends its own words with the page.
+  const W = Object.assign({
+    none: "No bucket open",
+    askAbout: "Ask about this bucket",
+    about: " about this bucket",
+    reading: "Reading the bucket\u2026",
+    openOne: "open a bucket in a merge review and it appears here with its warnings and pages.",
+    noWarnings: "No warnings on this bucket",
+    openedHere: "you opened it in this bucket",
+    outside: "clicked on the site, raised outside this bucket",
+    past: "Earlier answers for this bucket",
+    onlySees: "will only see the records.",
+    one: "Bucket",
+    scansKept: "in any bucket",
+    notesWhen: "when a bucket settles who someone is",
+    restart: "booktotree review",
+  }, window.ASSISTANT_WORDS || {});
 
   const S = {
     ctx: null,            // what the app last reported
@@ -468,21 +486,21 @@
     document.body.classList.toggle("has-thread", hasThread);
     $("context").classList.toggle("compact", hasThread && !S.expanded);
     if (hasThread && !S.expanded) {
-      const label = b ? b.name + " · " + plural(t.findings.size, "warning") + ", " + plural(t.pages.size, "page") : "No bucket open";
+      const label = b ? b.name + " · " + plural(t.findings.size, "warning") + ", " + plural(t.pages.size, "page") : W.none;
       foot.append(el("div", { class: "compact-line" }, [
         el("span", { class: "grow", text: label, title: label }),
-        el("button", { text: b && !chatIsAbout(b) ? "Ask about this bucket" : "Ask again", onclick: () => { S.expanded = true; renderContext(); } }),
+        el("button", { text: b && !chatIsAbout(b) ? W.askAbout : "Ask again", onclick: () => { S.expanded = true; renderContext(); } }),
       ]));
       return;
     }
     if (S.bucketError) box.append(el("div", { class: "error", text: S.bucketError }));
     if (!b) {
       const signedIn = S.ctx && S.ctx.signedIn;
-      box.append(el("div", { class: "ctx-empty", text: S.bucketLoading ? "Reading the bucket…" : signedIn
-        ? "Open a bucket in a merge review and it appears here with its warnings and pages. You can also ask about whatever is on screen: type a question and add the page numbers " + ai() + " should see."
-        : "Sign in on the left. Then open a bucket in a merge review and it appears here with its warnings and pages." }));
+      box.append(el("div", { class: "ctx-empty", text: S.bucketLoading ? W.reading : signedIn
+        ? W.openOne.charAt(0).toUpperCase() + W.openOne.slice(1) + " You can also ask about whatever is on screen: type a question and add the page numbers " + ai() + " should see."
+        : "Sign in on the left. Then " + W.openOne }));
     } else {
-      box.append(el("div", { class: "ctx-title" }, [el("b", { text: b.name }), el("span", { class: "ctx-sub", text: plural(b.count, "record") + " in " + plural(b.groups, "group") })]));
+      box.append(el("div", { class: "ctx-title" }, [el("b", { text: b.name }), el("span", { class: "ctx-sub", text: b.sub || plural(b.count, "record") + " in " + plural(b.groups, "group") })]));
       box.append(el("div", { class: "ctx-sub", text: b.bookTitle }));
       if (S.pastNotice) {
         box.append(el("div", { class: "notice" }, [
@@ -500,7 +518,7 @@
             el("div", {}, [
               el("div", { class: "f-title", text: f.title }),
               el("div", { class: "f-text", text: f.text }),
-              el("div", { class: "f-meta", text: [f.pages.length ? "Pages " + f.pages.join(", ") : "", answered || (f.marked ? "already marked" : ""), f.informational ? "for information" : "", f.outside ? "clicked on the site, raised outside this bucket" : !f.direct ? "raised on a related person" : ""].filter(Boolean).join(" · ") }),
+              el("div", { class: "f-meta", text: [f.pages.length ? "Pages " + f.pages.join(", ") : "", answered || f.state || (f.marked ? "already marked" : ""), f.informational ? "for information" : "", f.outside ? W.outside : !f.direct ? "raised on a related person" : ""].filter(Boolean).join(" · ") }),
             ]),
             el("button", { class: "f-ask", text: "Ask", title: "Ask " + ai() + " about just this warning, with its pages", disabled: !(S.ctx && S.ctx.ready),
               onclick: (e) => { e.preventDefault(); e.stopPropagation(); askFindings([f.key], false); } }),
@@ -508,7 +526,7 @@
           box.append(row);
         });
       } else {
-        box.append(el("div", { class: "ctx-label", text: "No warnings on this bucket" }));
+        box.append(el("div", { class: "ctx-label", text: W.noWarnings }));
       }
     }
     // page scans
@@ -521,7 +539,7 @@
       if (!t.allChips && pages.length > SHOWN_CHIPS) shown = pages.filter((p, i) => t.pages.has(p) || viewed.has(p) || i < SHOWN_CHIPS - t.pages.size);
       shown.forEach((p) => chips.append(el("span", {
         class: "chip" + (t.pages.has(p) ? " on" : "") + (viewed.has(p) ? " viewed" : ""), text: String(p), role: "button", tabindex: "0",
-        title: viewed.has(p) ? "Page " + p + " (you opened it in this bucket)" : "Page " + p,
+        title: viewed.has(p) ? "Page " + p + " (" + W.openedHere + ")" : "Page " + p,
         onclick: () => { t.pages.has(p) ? t.pages.delete(p) : t.pages.add(p); t.touched = true; renderContext(); },
         onkeydown: (e) => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); e.target.click(); } },
       })));
@@ -544,11 +562,11 @@
     const working = S.asking || (S.chat && S.chat.status === "working");
     const tooMany = t.pages.size > max;
     const nothing = !b && !S.note.trim() && !t.pages.size;
-    const button = el("button", { class: "primary", id: "ask", text: b ? "Ask " + ai() + " about this bucket" : "Ask " + ai() + "", disabled: working || tooMany || !(S.ctx && S.ctx.ready), title: "Alt+A", onclick: ask });
-    const why = tooMany ? "Untick some pages: at most " + max + " go in one question." : working ? "" + ai() + " is working…" : b && !t.pages.size ? "No pages ticked: " + ai() + " will only see the records." : nothing ? "" : "";
+    const button = el("button", { class: "primary", id: "ask", text: b ? "Ask " + ai() + W.about : "Ask " + ai() + "", disabled: working || tooMany || !(S.ctx && S.ctx.ready), title: "Alt+A", onclick: ask });
+    const why = tooMany ? "Untick some pages: at most " + max + " go in one question." : working ? "" + ai() + " is working…" : b && !t.pages.size ? "No pages ticked: " + ai() + " " + W.onlySees : nothing ? "" : "";
     foot.append(el("div", { class: "ask-row" }, [button, el("span", { class: "why", text: why })]));
     if (b && b.past && b.past.length) {
-      const past = el("details", { class: "past", open: !!S.pastNotice }, [el("summary", { text: "Earlier answers for this bucket (" + b.past.length + ")" })]);
+      const past = el("details", { class: "past", open: !!S.pastNotice }, [el("summary", { text: W.past + " (" + b.past.length + ")" })]);
       b.past.forEach((p) => past.append(el("div", { class: "past-item" + (S.pastNotice && (p.findings || []).some((k) => S.pastNotice.keys.includes(k)) ? " hit" : "") }, [
         el("div", { class: "past-when", text: p.at + (p.pages && p.pages.length ? " · pages " + p.pages.join(", ") : "") + (p.question ? " · " + p.question : "") }),
         el("div", { class: "answer", html: markdown(p.answer) }),
@@ -707,7 +725,7 @@
       const copy = el("button", { class: "link", text: "Copy", onclick: () => { navigator.clipboard.writeText(a.answer).then(() => { copy.textContent = "Copied"; setTimeout(() => { copy.textContent = "Copy"; }, 1200); }); } });
       box.append(el("details", { class: "hist-item", open: i === 0 }, [
         el("summary", null, [
-          el("b", { text: a.name || a.key || "Bucket" }),
+          el("b", { text: a.name || a.key || W.one }),
           el("span", { class: "hist-when", text: [a.at, a.pages && a.pages.length ? "pages " + a.pages.join(", ") : "", a.question].filter(Boolean).join(" \u00B7 ") }),
           el("span", { class: "hist-first", text: firstLine(a.answer) }),
         ]),
@@ -741,7 +759,7 @@
     w.cases.forEach((c, i) => {
       box.append(el("details", { class: "hist-item", open: i === 0 }, [
         el("summary", null, [
-          el("b", { text: c.bucketName || c.bucket || "Bucket" }),
+          el("b", { text: c.bucketName || c.bucket || W.one }),
           el("span", { class: "hist-when", text: [c.title, "marked \u201C" + (c.answer || "This is correct") + "\u201D by " + (c.by || "the earlier reviewer"), c.pages && c.pages.length ? "page " + c.pages.join(", ") : ""].filter(Boolean).join(" \u00B7 ") }),
           el("span", { class: "hist-first", text: firstLine(c.why) }),
         ]),
@@ -798,7 +816,7 @@
     const pages = scans ? scans.pages : 0;
     const size = scans ? scans.bytes / 1048576 : 0;
     $("set-scans").textContent = (pages ? pages + (pages === 1 ? " page, " : " pages, ") + (size < 10 ? size.toFixed(1) : Math.round(size)) + " MB. " : "None yet. ")
-      + "A page is downloaded the first time a question needs it and read from this computer after that, in any bucket. Pages not used for 30 days are deleted.";
+      + "A page is downloaded the first time a question needs it and read from this computer after that, " + W.scansKept + ". Pages not used for 30 days are deleted.";
     $("set-scans-clear").disabled = !pages;
   }
   async function clearScans() {
@@ -814,7 +832,7 @@
     $("set-notes-box").hidden = !notes;
     if (!notes) return;
     $("set-notes").value = notes.text;
-    $("set-notes-hint").textContent = "For " + notes.title + ". The assistant adds a line here when a bucket settles who someone is or shows a way this book keeps being misread, and gets these lines with every later question about the book. One note per line. Correct or delete any that are wrong, then Save.";
+    $("set-notes-hint").textContent = "For " + notes.title + ". The assistant adds a line here " + W.notesWhen + " or shows a way this book keeps being misread, and gets these lines with every later question about the book. One note per line. Correct or delete any that are wrong, then Save.";
   }
   async function saveSettings(reset) {
     const body = { assistant: $("set-assistant").value, gemini_model: $("set-gemini-model").value, model: $("set-model").value, effort: $("set-effort").value, split_spreads: $("set-split").checked, auto_ask: $("set-auto").checked, auto_pages: $("set-autopages").checked, instructions: $("set-instructions").value, reset: !!reset };
@@ -939,7 +957,7 @@
   }
   async function readContext() {
     const ctx = await api("/context");
-    const shape = [ctx.signedIn, ctx.ready, ctx.book, ctx.assistant].join("|");
+    const shape = [ctx.signedIn, ctx.ready, ctx.book, ctx.assistant, ctx.problem || ""].join("|");
     $("ai-name").textContent = chatAi();
     if (ctx.assistant !== (S.ctx || {}).assistant) setTimeout(() => { $("model-tag").textContent = modelName(); }, 0);
     const reshaped = shape !== S.ctxShape;
@@ -949,7 +967,7 @@
     $("banner").hidden = ctx.ready;
     if (!ctx.ready) $("banner").textContent = ctx.assistant === "gemini"
       ? "Google’s Antigravity program (agy) was not found on this computer. Install Antigravity and run “agy” once in a terminal to sign in with your Google account, or choose Claude in Settings."
-      : "Claude Code was not found on this computer. Install it, run “claude” once in a terminal to sign in, then reopen this window.";
+      : (ctx.problem || "Claude Code was not found on this computer. Install it, run “claude” once in a terminal to sign in, then reopen this window.").replace(/`/g, "");
     const id = ctx.bucket ? ctx.bucket.book + "\n" + ctx.bucket.key + "\n" + ctx.bucket.at : "";
     if (id !== S.bucketId) {
       S.bucketId = id; S.bucketSeq = ctx.bucket ? ctx.bucket.seq : -1; lastBucketLoad = Date.now();
@@ -968,13 +986,17 @@
     try { await refresh(); }
     catch (e) {
       $("banner").hidden = false;
-      $("banner").textContent = "The app behind this window has stopped. Close the window and start booktotree review again.";
+      $("banner").textContent = "The app behind this window has stopped. Close the window and start " + W.restart + " again.";
     }
     setTimeout(tick, 1300);
   }
 
   async function start() {
     wire();
+    // Wording another window sent for the page itself: hover texts and the note under Settings.
+    Object.entries(W.titles || {}).forEach(([id, text]) => { if ($(id)) $(id).title = text; });
+    if (W.sent && $("set-sent")) $("set-sent").textContent = W.sent;
+    if (W.title) document.title = W.title;
     let collapsed = false;
     try { collapsed = localStorage.getItem(COLLAPSED) === "1"; } catch (e) {}
     setCollapsed(collapsed);

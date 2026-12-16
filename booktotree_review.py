@@ -91,6 +91,12 @@ WRONG_HEADING = "Wrong reviewer answers"
 NOTES_PER_ANSWER = 4     # notes kept from one answer
 NOTES_KEPT = 600         # notes kept for one book
 NOTES_SENT = 9000        # characters of notes sent with a question
+# The tree review window (booktotree_tree.py) is this same program looking at
+# a person instead of a bucket. It puts its own name and wording here.
+APP_NAME = "booktotree-review"       # what /_assistant/ping answers, so a second start finds its own window
+WORDS = {"reading": "Reading the bucket", "check": "Check this bucket",
+         "moved": "The open bucket changed. Check the panel and ask again.", "window": "review window"}
+UI_WORDS = {}                        # wording for the panel's page; empty keeps the page's own
 
 DEFAULT_INSTRUCTIONS = """\
 You are helping a reviewer with the merge review of a genealogy book in the \
@@ -971,6 +977,36 @@ def page_numbers(values):
     return pages[:MAX_PAGES]
 
 
+def runnable(path):
+    """Whether this file is a program that can be started. An update of Claude
+    Code that did not finish leaves a short text file named claude.exe in the
+    program's place. Starting that makes Windows put up an error box, behind
+    this window, and wait for someone to close it."""
+    try:
+        if not (path and os.path.isfile(path)):
+            return False
+        if os.name != "nt" or not path.lower().endswith(".exe"):
+            return True
+        with open(path, "rb") as f:
+            return f.read(2) == b"MZ"
+    except OSError:
+        return False
+
+
+def claude_places():
+    """Where the `claude` program is looked for, best first."""
+    places = [shutil.which("claude.exe")]
+    shim = shutil.which("claude")
+    for base in (os.path.dirname(shim) if shim else None,
+                 os.path.join(os.environ.get("APPDATA") or "", "npm")):
+        if base:
+            places.append(os.path.join(base, "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe"))
+    places.append(os.path.join(os.path.expanduser("~"), ".local", "bin", "claude.exe"))
+    if os.name != "nt":
+        places.append(shim)
+    return [p for p in places if p]
+
+
 def find_claude():
     """The `claude` program, as a command list, or None."""
     override = os.environ.get("BOOKTOTREE_CLAUDE")
@@ -982,19 +1018,27 @@ def find_claude():
         except ValueError:
             pass
         return [override] if os.path.isfile(override) else None
-    candidates = [shutil.which("claude.exe")]
-    shim = shutil.which("claude")
-    for base in (os.path.dirname(shim) if shim else None,
-                 os.path.join(os.environ.get("APPDATA") or "", "npm")):
-        if base:
-            candidates.append(os.path.join(base, "node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe"))
-    candidates.append(os.path.join(os.path.expanduser("~"), ".local", "bin", "claude.exe"))
-    if os.name != "nt":
-        candidates.append(shim)
-    for c in candidates:
-        if c and os.path.isfile(c):
+    for c in claude_places():
+        if runnable(c):
             return [c]
     return None
+
+
+CLAUDE_BROKEN = ("Claude Code is updating itself, or its last update did not finish, so it cannot start yet. Wait a "
+                 "minute and ask again. If this stays, close every terminal that has Claude Code open, run "
+                 "`npm install -g @anthropic-ai/claude-code` in a new one, wait for it to end, then ask again.")
+UPDATE_WAIT = 150      # seconds a question waits for an update of Claude Code to put the program back
+CLAUDE_MISSING = ("Claude Code was not found on this computer. Install it (npm install -g "
+                  "@anthropic-ai/claude-code), run `claude` once to sign in, then try again.")
+
+
+def claude_problem():
+    """Why Claude cannot be asked, in words for the panel; "" when it can."""
+    if find_claude():
+        return ""
+    if not os.environ.get("BOOKTOTREE_CLAUDE") and any(os.path.isfile(p) for p in claude_places()):
+        return CLAUDE_BROKEN
+    return CLAUDE_MISSING
 
 
 def find_gemini():
@@ -1011,7 +1055,7 @@ def find_gemini():
     home = os.path.expanduser("~")
     for c in (os.path.join(home, ".gemini", "bin", "agy.exe"), os.path.join(home, ".gemini", "bin", "agy"),
               shutil.which("agy.exe"), shutil.which("agy")):
-        if c and os.path.isfile(c):
+        if runnable(c):
             return [c]
     return None
 
@@ -1100,9 +1144,16 @@ class Chat:
         if self.engine == "gemini":
             return self._spawn_gemini(settings)
         command = find_claude()
+        if not command and claude_problem() == CLAUDE_BROKEN:
+            # Claude Code updates itself every so often, and for the time that takes (half a
+            # minute, longer on a slow line) only a placeholder is there. Wait for the program.
+            self._touch(stage="Claude Code is updating itself. Waiting for it")
+            until = time.time() + UPDATE_WAIT
+            while not command and time.time() < until and not self.stopped:
+                time.sleep(2)
+                command = find_claude()
         if not command:
-            raise SiteError("Claude Code was not found on this computer. Install it (npm install -g "
-                            "@anthropic-ai/claude-code), run `claude` once to sign in, then try again.")
+            raise SiteError(claude_problem() or CLAUDE_MISSING)
         instructions = read_instructions()
         args = command + ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
                           "--include-partial-messages", "--tools", "", "--strict-mcp-config", "--safe-mode",
@@ -1358,7 +1409,7 @@ class Chat:
             findings, inferred = [], []
             chosen = {k for k in request.get("findings") or [] if isinstance(k, str)}
             if opened:
-                self._touch(stage="Reading the bucket")
+                self._touch(stage=WORDS["reading"])
                 detail = bucket_detail(book, opened["key"], token, role)
                 report = tree_check(book, token, role, fresh=True)
                 findings = bucket_findings(detail, report,
@@ -1383,7 +1434,7 @@ class Chat:
                                        notes_for(book) if book else None)
             content.append({"type": "text", "text": self.preface + text})
             shown = question.strip() or (("What should I do about this warning?" if len(self.finding_keys) == 1
-                                          else "Check this bucket") if opened else "What should I do here?")
+                                          else WORDS["check"]) if opened else "What should I do here?")
             with _lock:
                 self.turns.append({"role": "user", "text": shown, "pages": pages,
                                    "findings": [f["text"] for f in findings if f["key"] in chosen]})
@@ -1395,7 +1446,8 @@ class Chat:
             self._send(content)
         except SiteError as e:
             self._kill()
-            self._fail(str(e))
+            if not self.stopped:     # stopped while waiting: leave it stopped
+                self._fail(str(e))
         except (OSError, ValueError) as e:
             self._gave_up(e)
         except Exception as e:       # anything unforeseen must still end the wait
@@ -1557,7 +1609,7 @@ def start_chat(request):
         opened = SEEN.open_bucket() if asked else None
         if asked and (not opened or (opened["book"], opened["key"]) != (asked.get("book"), asked.get("key"))):
             # the window has moved on since the panel last looked
-            raise SiteError("The open bucket changed. Check the panel and ask again.")
+            raise SiteError(WORDS["moved"])
         if CHAT:
             CHAT.close()
         CHAT = Chat(secrets.token_hex(6))
@@ -2008,7 +2060,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             with open(os.path.join(UI_DIR, "index.html"), encoding="utf-8") as f:
-                page = f.read().replace("__KEY__", Handler.key)
+                page = f.read().replace("__KEY__", Handler.key).replace(
+                    "__WORDS__", json.dumps(UI_WORDS).replace("<", "\\u003c"))
             body = page.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", TYPES[".html"])
@@ -2035,7 +2088,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
             return
         if path == "/ping":
-            return self._json({"app": "booktotree-review"})
+            return self._json({"app": APP_NAME})
         # Everything below acts for the person at the window: it needs the key
         # that only the window's own page is given.
         if not secrets.compare_digest(self.headers.get("X-Assistant-Key") or "", Handler.key):
@@ -2079,7 +2132,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 assistant = read_settings().get("assistant")
                 assistant = assistant if assistant in ASSISTANTS else "claude"
                 out.update(assistant=assistant, assistantName=ASSISTANTS[assistant],
-                           ready=bool(find_assistant(assistant)), claude=bool(find_claude()))
+                           ready=bool(find_assistant(assistant)), claude=bool(find_claude()),
+                           problem=claude_problem() if assistant == "claude" else "")
             return out
         if get and path == "/bucket":
             bucket = SEEN.open_bucket()
@@ -2306,9 +2360,23 @@ def wait_for_window(browser, started):
 def already_running(port):
     try:
         with urllib.request.urlopen("http://127.0.0.1:%d/_assistant/ping" % port, timeout=3) as resp:
-            return json.loads(resp.read().decode("utf-8")).get("app") == "booktotree-review"
+            return json.loads(resp.read().decode("utf-8")).get("app") == APP_NAME
     except (OSError, ValueError):
         return False
+
+
+def quiet_errors():
+    """Have Windows report a program that cannot start to this app, as an
+    error, in place of an error box of its own. Such a box opens behind the
+    window, and the start waits until it is closed, so the panel would sit on
+    "Starting" for good. The assistant's own program is started the same way."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            kernel = ctypes.windll.kernel32
+            kernel.SetErrorMode(kernel.GetErrorMode() | 0x0001 | 0x0002 | 0x8000)
+        except (ImportError, AttributeError, OSError):
+            pass
 
 
 def main(argv=None):
@@ -2322,11 +2390,12 @@ def main(argv=None):
         if already_running(port):
             open_window(port)       # a second start just brings up a window
             return 0
-        message = "The review window could not start: port %d is in use by another program." % port
+        message = "The %s could not start: port %d is in use by another program." % (WORDS["window"], port)
         log(message)
         if sys.stdout:
             print(message)
         return 1
+    quiet_errors()
     tidy_scans()
     shutil.rmtree(os.path.join(LOCAL_DIR, "gemini"), ignore_errors=True)     # scan copies left by an earlier run
     log("started on port %d" % port)
