@@ -1,2 +1,4 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# Shell scripts must keep Unix line endings to run
+*.sh text eol=lf

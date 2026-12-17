@@ -1,6 +1,7 @@
 /* The Claude panel beside the Review Console. It watches which bucket is open
    (the app on this computer tells it), lets you tick warnings and page scans,
-   and shows the answer from Claude or Gemini. It never changes anything on the site. */
+   and shows the answer from Claude or Gemini. It changes nothing on the site
+   itself; with auto review switched on, the app behind it does (see below). */
 (function () {
   "use strict";
   const KEY = window.ASSISTANT_KEY;
@@ -47,6 +48,9 @@
     also: [],             // clicked warnings this bucket does not list itself, to be listed with it
     tried: new Set(),     // clicked boxes the bucket has been read again for
     switching: false,     // another bucket is being read
+    canAct: false,        // this window has auto review (the merge review window)
+    reread: new Set(),    // changes of auto review the site's page has been asked to read
+    stalePage: "",        // the bucket the site's page still shows as it was before auto review's changes
   };
 
   async function api(path, body) {
@@ -655,6 +659,7 @@
             el("ul", {}, turn.wrong.map((w) => el("li", {}, [el("b", { text: w.title + (w.by ? " (" + w.by + ")" : "") + (w.pages && w.pages.length ? ", page " + w.pages.join(", ") : "") + ": " }), el("span", { text: w.why })]))),
             el("button", { class: "link", text: "See all saved for this book", onclick: openWrong }),
           ]) : null,
+          changesBox(chat, turn, chat.turns.indexOf(turn)),
           turn.problem ? el("div", { class: "wants", text: turn.problem }) : null,
           turn.tools && turn.tools.length ? el("div", { class: "wants", text: chatAi() + " also used: " + turn.tools.join(", ") + ". It was told to use only the page scans, so check this answer against the pages." }) : null,
           turn.wants && turn.wants.length ? el("div", { class: "wants" }, [
@@ -692,6 +697,89 @@
     return S.ctx && S.ctx.assistant === "gemini" ? (S.settings.gemini_model || "default model") : S.settings.model;
   }
 
+  // ------------------------------------------------------- auto review
+  // With auto review on, the app makes the changes an answer asks for on the
+  // site and lists them under the answer. The site's page keeps its own copy
+  // of the bucket, so it is then asked to read the bucket again, through its
+  // own bucket picker: the same as picking the bucket in its list.
+  const MARK = { done: "\u2713", same: "=", failed: "\u2717", skipped: "\u2013" };
+  function changeItems(items) {
+    return el("ul", { class: "changes" }, (items || []).map((i) => el("li", { class: "change " + i.state }, [
+      el("span", { class: "mark", text: MARK[i.state] || "" }),
+      el("span", { text: i.text + (i.state === "same" ? " (no change needed" + (i.why ? ": " + i.why : "") + ")" : i.state === "failed" ? " \u2014 NOT done" + (i.why ? ": " + i.why : "") : i.why ? " \u2014 " + i.why : "") }),
+    ])));
+  }
+  function changesBox(chat, turn, index) {
+    const c = turn.changes;
+    if (!c) return null;
+    if (c.state === "working") return el("div", { class: "kept acted" }, [el("div", { class: "kept-label", text: "Making the changes on the site\u2026" })]);
+    const failed = (c.items || []).some((i) => i.state === "failed") || !!c.error;
+    const gone = (c.warnings || []).filter((w) => w.state !== "open").length;
+    return el("div", { class: "kept acted" + (failed ? " failed" : ""), title: "What auto review did on the site after this answer. Everything is also written to changes.jsonl." }, [
+      el("div", { class: "kept-label", text: (c.made ? "Done on the site" : "Nothing was changed on the site") + (c.name ? " \u00b7 " + c.name : "") }),
+      changeItems(c.items),
+      c.error ? el("div", { class: "change-error", text: c.error }) : null,
+      c.warnings && c.warnings.length ? el("div", { class: "change-after", text: gone === c.warnings.length
+        ? (gone === 1 ? "The site no longer lists this warning as open." : "The site no longer lists these " + gone + " warnings as open.")
+        : gone ? gone + " of " + c.warnings.length + " warnings are no longer open on the site; the rest still are." : (c.warnings.length === 1 ? "The site still lists this warning." : "The site still lists these warnings.") }) : null,
+      S.stalePage && S.stalePage === c.key && c.made ? el("div", { class: "change-error", text: "The site's page still shows this bucket as it was. Pick the bucket again in the site's bucket list to see the changes; until then the site will not save a group change made there." }) : null,
+      c.undone ? el("div", {}, [el("div", { class: "kept-label", text: "Put back" }), changeItems(c.undone.items), c.undone.error ? el("div", { class: "change-error", text: c.undone.error }) : null]) : null,
+      c.canUndo ? el("button", { class: "link", text: "Put these changes back", disabled: chat.status === "working", onclick: async () => {
+        if (!window.confirm("Put back the changes made after this answer?\n\nThe groups, stars and answers go back to what they were before it.")) return;
+        const reply = await api("/changes", { undo: index });
+        if (reply.error) window.alert(reply.error);
+        if (reply.chat) { S.chatSig = ""; setChat(reply.chat); }
+      } }) : null,
+    ]);
+  }
+  function sitePicker() {
+    const doc = siteDoc(), node = doc && doc.querySelector(".mr-bucketsel");
+    if (!node) return null;
+    const name = Object.keys(node).find((k) => k.indexOf("__reactFiber$") === 0);
+    let fiber = name ? node[name] : null;
+    for (let i = 0; fiber && i < 12; i += 1, fiber = fiber.return) {
+      const props = fiber.memoizedProps;
+      if (props && typeof props.onSelect === "function" && Array.isArray(props.buckets)) return props;
+    }
+    return null;
+  }
+  function rereadBucket(key) {
+    // Only when the site is showing that bucket: any other it reads afresh when it is opened.
+    if (!S.ctx || !S.ctx.bucket || S.ctx.bucket.key !== key) return;
+    const seq = S.ctx.bucket.seq;
+    try { const picker = sitePicker(); if (picker) picker.onSelect(key); } catch (e) {}
+    setTimeout(() => {        // the site has read it again when its count of reads has gone up
+      const now = S.ctx && S.ctx.bucket;
+      const stale = !!(now && now.key === key && now.seq === seq);
+      if ((S.stalePage === key) !== stale) { S.stalePage = stale ? key : ""; renderThread(); }
+      if (stale) loadBucket(true, true);
+    }, 9000);
+  }
+  function afterChanges(chat) {
+    if (!chat || chat.status === "working") return;
+    chat.turns.forEach((turn, i) => {
+      const c = turn.changes;
+      if (!c || c.state !== "done" || !(c.made || c.undone)) return;
+      const id = chat.id + ":" + i + (c.undone ? ":back" : "");
+      if (S.reread.has(id)) return;
+      S.reread.add(id);
+      rereadBucket(c.key);
+    });
+  }
+  function showAutoTag() {
+    const on = !!(S.canAct && S.settings && S.settings.auto_review);
+    $("auto-tag").hidden = !S.canAct;          // only the merge review window has it
+    $("auto-tag").textContent = on ? "Auto: on" : "Auto: off";
+    $("auto-tag").classList.toggle("on", on);
+    document.body.classList.toggle("auto-review", on);
+  }
+  async function switchAuto() {
+    const on = !(S.settings && S.settings.auto_review);
+    if (on && !window.confirm("Switch auto review on?\n\nFrom the next question, the app makes the changes an answer asks for on the site itself, as you, without asking first: moving rows between groups, starring values, removing a wrong parent or marriage. Each change is listed under the answer with a way to put it back.\n\nSettings (the gear) has two more choices: joining across buckets, and answering warnings for you.")) return;
+    const reply = await api("/settings", { auto_review: on });
+    if (reply.settings) { S.settings = reply.settings; showAutoTag(); if ($("set-autoreview")) { $("set-autoreview").checked = on; showAutoRows(); } }
+  }
+
   let chatTimer = null;
   function setChat(chat) {
     const sig = chat ? chat.id + ":" + chat.rev : "";
@@ -699,6 +787,7 @@
     const wasWorking = S.chat && S.chat.status === "working";
     S.chat = chat || null; S.chatSig = sig;
     if (changed) renderThread();
+    if (changed) afterChanges(chat);
     const working = chat && chat.status === "working";
     const threadNow = !!(chat && (chat.turns.length || chat.status !== "idle"));
     if (wasWorking !== working || (changed && !chat) || threadNow !== document.body.classList.contains("has-thread")) renderContext();
@@ -821,7 +910,12 @@
   // --------------------------------------------------------- the settings
   async function openSettings() {
     const reply = await api("/settings");
-    S.settings = reply.settings;
+    S.settings = reply.settings; S.canAct = !!reply.canAct;
+    $("auto-box").hidden = !S.canAct;
+    $("set-autoreview").checked = !!reply.settings.auto_review;
+    $("set-autojoin").checked = reply.settings.auto_join !== false;
+    $("set-autoanswer").checked = !!reply.settings.auto_answer;
+    showAutoRows();
     const fill = (select, values, current, names) => { select.textContent = ""; values.forEach((v) => select.append(el("option", { value: v, text: (names && names[v]) || v, selected: v === current }))); };
     fill($("set-model"), reply.models, reply.settings.model, { sonnet: "Sonnet (faster)", opus: "Opus (recommended)", fable: "Fable (most capable, uses more of your limit)", haiku: "Haiku (fastest)" });
     fill($("set-effort"), reply.efforts, reply.settings.effort, { "": "Default", low: "Low (quicker)", medium: "Medium", high: "High", xhigh: "Extra high (slower)" });
@@ -852,6 +946,10 @@
     const reply = await api("/settings", { clear_scans: true });
     showScans(reply.scans);
   }
+  function showAutoRows() {
+    const on = $("set-autoreview").checked;
+    $("set-autojoin").disabled = !on; $("set-autoanswer").disabled = !on;
+  }
   function showAssistantRows() {
     const gemini = $("set-assistant").value === "gemini";
     $("row-model").hidden = gemini; $("row-effort").hidden = gemini; $("row-gemini-model").hidden = !gemini;
@@ -864,7 +962,7 @@
     $("set-notes-hint").textContent = "For " + notes.title + ". The assistant adds a line here " + W.notesWhen + " or shows a way this book keeps being misread, and gets these lines with every later question about the book. One note per line. Correct or delete any that are wrong, then Save.";
   }
   async function saveSettings(reset) {
-    const body = { assistant: $("set-assistant").value, gemini_model: $("set-gemini-model").value, model: $("set-model").value, effort: $("set-effort").value, split_spreads: $("set-split").checked, auto_ask: $("set-auto").checked, auto_pages: $("set-autopages").checked, instructions: $("set-instructions").value, reset: !!reset };
+    const body = { assistant: $("set-assistant").value, gemini_model: $("set-gemini-model").value, model: $("set-model").value, effort: $("set-effort").value, split_spreads: $("set-split").checked, auto_ask: $("set-auto").checked, auto_pages: $("set-autopages").checked, auto_review: $("set-autoreview").checked, auto_join: $("set-autojoin").checked, auto_answer: $("set-autoanswer").checked, instructions: $("set-instructions").value, reset: !!reset };
     if (S.notesBook) body.notes = { book: S.notesBook, text: $("set-notes").value };
     const reply = await api("/settings", body);
     S.settings = reply.settings;
@@ -873,6 +971,7 @@
     showScans(reply.scans);
     $("set-note").textContent = "Saved. " + (reply.isDefault ? "Using the built-in instructions." : "Using your own instructions.") + " It applies from the next question.";
     $("model-tag").textContent = modelName();
+    showAutoTag();
   }
   function closeSettings() { showView("main"); }
 
@@ -949,6 +1048,8 @@
     $("set-reset").onclick = () => saveSettings(true);
     $("set-scans-clear").onclick = () => clearScans().catch(() => {});
     $("set-assistant").onchange = showAssistantRows;
+    $("set-autoreview").onchange = showAutoRows;
+    $("auto-tag").onclick = switchAuto;
     $("followup").addEventListener("submit", async (e) => {
       e.preventDefault();
       const text = $("followup-text").value.trim();
@@ -1034,9 +1135,10 @@
     setCollapsed(collapsed);
     try {
       const reply = await api("/settings");
-      S.settings = reply.settings;
+      S.settings = reply.settings; S.canAct = !!reply.canAct;
       setWidth(reply.settings.panel_width);
       $("model-tag").textContent = modelName();
+      showAutoTag();
     } catch (e) {}
     startSite();
     renderContext();

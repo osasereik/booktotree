@@ -39,7 +39,7 @@ import booktotree_review as rv
 
 PORT = 47653
 DATA_DIR = os.path.join(rv.HERE, "extract_assistant")   # settings, instructions, earlier answers (git-ignored)
-LOCAL_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or rv.HERE, "booktotree-extract")   # the window's own browser profile
+LOCAL_DIR = os.path.join(rv.LOCAL_BASE, "booktotree-extract")   # the window's own browser profile
 REVIEW_DATA, REVIEW_LOCAL = rv.DATA_DIR, rv.LOCAL_DIR   # the review window's folders: scans and book notes are shared
 MAX_ROWS = 90         # records of the page written out in one question
 LINK_PAGES = 3        # other pages whose records are read because this page's records point at them
@@ -1064,6 +1064,7 @@ def install():
     """Point the review window's program at extraction review. Everything it does
     stays as it is; only what it follows, says and where it keeps things changes."""
     rv.PORT = PORT
+    rv.AUTO_REVIEW = False            # auto review is the merge review window's alone
     rv.APP_NAME = "booktotree-extract"
     rv.DATA_DIR, rv.LOCAL_DIR = DATA_DIR, LOCAL_DIR
     rv.SETTINGS_JSON = os.path.join(DATA_DIR, "settings.json")

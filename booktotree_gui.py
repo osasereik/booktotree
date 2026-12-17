@@ -29,13 +29,14 @@ import contextlib
 import json
 import os
 import queue
+import shutil
 import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
 from datetime import datetime
-from tkinter import messagebox, ttk
+from tkinter import font as tkfont, messagebox, ttk
 
 import booktotree_counter as core
 
@@ -46,6 +47,24 @@ except Exception:  # not installed, or no desktop to show an icon on
     pystray = None
 
 APP_NAME = "booktotree records counter"
+WINDOWS = os.name == "nt"
+LINUX = sys.platform.startswith("linux")
+# Linux: notifications go through the desktop's own notify-send, which needs
+# no icon by the clock.
+NOTIFY_SEND = shutil.which("notify-send") if LINUX else None
+
+
+# The window's fonts. Segoe UI is a Windows font: elsewhere the desktop's own
+# sans-serif and monospace fonts are used.
+def ui(size):
+    return ("Segoe UI", size) if WINDOWS else ("sans-serif", size)
+
+
+def ui_bold(size):
+    return ("Segoe UI Semibold", size) if WINDOWS else ("sans-serif", size, "bold")
+
+
+MONO = "Consolas" if WINDOWS else "monospace"
 
 # Window colours. The green and blue of the meters were checked as a pair for
 # colour-blind separation and contrast; change them together, not one at a time.
@@ -179,12 +198,38 @@ def make_icon(size=64):
     image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
     draw = ImageDraw.Draw(image)
     draw.rounded_rectangle((0, 0, size - 1, size - 1), radius=size // 5, fill=GREEN)
-    try:
-        font = ImageFont.truetype("segoeuib.ttf", int(size * 0.52))
-        draw.text((size / 2, size / 2 - size * 0.04), "bt", fill="white", font=font, anchor="mm")
-    except (OSError, ValueError):  # font not on this computer: a plain white bar will do
-        draw.rectangle((size * 0.25, size * 0.42, size * 0.75, size * 0.58), fill="white")
+    for name in ("segoeuib.ttf", "AdwaitaSans-Regular.ttf", "DejaVuSans-Bold.ttf", "LiberationSans-Bold.ttf"):
+        try:
+            font = ImageFont.truetype(name, int(size * 0.52))
+            try:
+                font.set_variation_by_name("Bold")   # a font that holds every weight in one file
+            except (OSError, ValueError, AttributeError):
+                pass
+            draw.text((size / 2, size / 2 - size * 0.04), "bt", fill="white", font=font, anchor="mm")
+            return image
+        except (OSError, ValueError):
+            pass
+    # none of the fonts is on this computer: a plain white bar will do
+    draw.rectangle((size * 0.25, size * 0.42, size * 0.75, size * 0.58), fill="white")
     return image
+
+
+def tray_host():
+    """Whether the desktop has a place for an icon by the clock. Windows
+    always has. GNOME has one only with the "AppIndicator and
+    KStatusNotifierItem Support" extension switched on: without it an icon
+    would be made and never shown, and a window closed to it could not be
+    opened again."""
+    if not LINUX:
+        return True
+    try:
+        done = subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus",
+                               "--object-path", "/org/freedesktop/DBus",
+                               "--method", "org.freedesktop.DBus.NameHasOwner", "org.kde.StatusNotifierWatcher"],
+                              capture_output=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return done.returncode == 0 and b"true" in done.stdout
 
 
 class QueueWriter:
@@ -213,6 +258,8 @@ class Glance(tk.Toplevel):
     def __init__(self, app):
         super().__init__(app)
         self.app = app
+        if not WINDOWS:   # a Linux desktop keeps the panel's spot only if it is chosen while the panel is hidden
+            self.withdraw()
         self.overrideredirect(True)          # no title bar, no taskbar button
         self.attributes("-topmost", True)
         c = self.canvas = tk.Canvas(self, width=self.WIDTH, height=self.HEIGHT, bg=W_SURFACE,
@@ -221,9 +268,9 @@ class Glance(tk.Toplevel):
         self.rows = {}
         for i, (key, name) in enumerate((("today", "Today"), ("week", "This week"))):
             y = 17 + i * 40
-            c.create_text(self.PAD, y, anchor="w", text=name, fill=W_INK2, font=("Segoe UI", 9))
+            c.create_text(self.PAD, y, anchor="w", text=name, fill=W_INK2, font=ui(9))
             value = c.create_text(self.WIDTH - self.PAD, y, anchor="e", fill=W_INK,
-                                  font=("Segoe UI Semibold", 10))
+                                  font=ui_bold(10))
             self.rows[key] = (value, y + 17)
         c.create_line(self.PAD, 86, self.WIDTH - self.PAD, 86, fill=W_LINE)
         self.lines = {}
@@ -231,9 +278,9 @@ class Glance(tk.Toplevel):
                                          ("site_week", "Site timer, week"),
                                          ("site_period", "Site timer, period"))):
             y = 103 + i * 21
-            c.create_text(self.PAD, y, anchor="w", text=name, fill=W_INK2, font=("Segoe UI", 9))
+            c.create_text(self.PAD, y, anchor="w", text=name, fill=W_INK2, font=ui(9))
             self.lines[key] = c.create_text(self.WIDTH - self.PAD, y, anchor="e", fill=W_INK,
-                                            font=("Segoe UI", 9))
+                                            font=ui(9))
         c.bind("<ButtonPress-1>", self._grab)
         c.bind("<B1-Motion>", self._drag)
         c.bind("<ButtonRelease-1>", self._drop)
@@ -242,6 +289,8 @@ class Glance(tk.Toplevel):
         self._offset = (0, 0)
         self._moved = False
         self._place()
+        if not WINDOWS:
+            self.deiconify()
 
     def _place(self):
         """Where it was last dragged to, or the bottom right corner; always
@@ -311,7 +360,7 @@ class Glance(tk.Toplevel):
 
 class App(tk.Tk):
     def __init__(self, lock=None):
-        super().__init__()
+        super().__init__(className="booktotree")   # the name Linux desktops match to the app's menu entry
         self.title(APP_NAME)
         self.geometry("960x680")
         self.minsize(920, 670)
@@ -370,30 +419,30 @@ class App(tk.Tk):
         st = ttk.Style(self)
         if "clam" in st.theme_names():
             st.theme_use("clam")
-        st.configure(".", background=PAGE, foreground=INK, font=("Segoe UI", 10),
+        st.configure(".", background=PAGE, foreground=INK, font=ui(10),
                      bordercolor=EDGE, lightcolor=SURFACE, darkcolor=SURFACE, focuscolor=PAGE)
-        st.configure("Head.TLabel", font=("Segoe UI Semibold", 15))
+        st.configure("Head.TLabel", font=ui_bold(15))
         st.configure("Muted.TLabel", foreground=INK2)
-        st.configure("Section.TLabel", font=("Segoe UI Semibold", 10))
+        st.configure("Section.TLabel", font=ui_bold(10))
 
         # Tiles
-        st.configure("Caption.TLabel", background=SURFACE, foreground=INK2, font=("Segoe UI", 9))
-        st.configure("Hero.TLabel", background=SURFACE, font=("Segoe UI Semibold", 22))
-        st.configure("HeroOf.TLabel", background=SURFACE, foreground=INK2, font=("Segoe UI", 11))
-        st.configure("Stat.TLabel", background=SURFACE, font=("Segoe UI Semibold", 15))
+        st.configure("Caption.TLabel", background=SURFACE, foreground=INK2, font=ui(9))
+        st.configure("Hero.TLabel", background=SURFACE, font=ui_bold(22))
+        st.configure("HeroOf.TLabel", background=SURFACE, foreground=INK2, font=ui(11))
+        st.configure("Stat.TLabel", background=SURFACE, font=ui_bold(15))
         st.configure("Body.TLabel", background=SURFACE)
 
         # Tabs: flat, the selected one white with dark text
         st.configure("TNotebook", background=PAGE, bordercolor=LINE, lightcolor=PAGE, darkcolor=PAGE,
                      tabmargins=(0, 0, 0, 0))
         st.configure("TNotebook.Tab", background=PAGE, foreground=INK2, bordercolor=PAGE,
-                     lightcolor=PAGE, darkcolor=PAGE, padding=(18, 8), font=("Segoe UI", 10))
+                     lightcolor=PAGE, darkcolor=PAGE, padding=(18, 8), font=ui(10))
         st.map("TNotebook.Tab",
                background=[("selected", SURFACE), ("active", "#f0f0f0")],
                foreground=[("selected", INK)],
                bordercolor=[("selected", LINE)],
                lightcolor=[("selected", SURFACE)],
-               font=[("selected", ("Segoe UI Semibold", 10))])
+               font=[("selected", ui_bold(10))])
 
         # Buttons: quiet by default, green for the main action
         st.configure("TButton", background=SURFACE, foreground=INK, bordercolor=EDGE,
@@ -401,7 +450,7 @@ class App(tk.Tk):
         st.map("TButton", background=[("disabled", PAGE), ("pressed", "#e7e7e7"), ("active", "#f0f0f0")],
                foreground=[("disabled", EDGE)])
         st.configure("Accent.TButton", background=GREEN, foreground="#ffffff", bordercolor=GREEN,
-                     lightcolor=GREEN, darkcolor=GREEN, font=("Segoe UI Semibold", 10))
+                     lightcolor=GREEN, darkcolor=GREEN, font=ui_bold(10))
         st.map("Accent.TButton",
                background=[("disabled", "#9cc9a3"), ("pressed", GREEN_DARK), ("active", GREEN_DARK)],
                bordercolor=[("disabled", "#9cc9a3"), ("active", GREEN_DARK)],
@@ -421,7 +470,7 @@ class App(tk.Tk):
                      bordercolor=LINE, lightcolor=SURFACE, darkcolor=SURFACE)
         st.configure("Treeview.Heading", background=PAGE, foreground=INK2, bordercolor=LINE,
                      lightcolor=PAGE, darkcolor=PAGE, relief="flat", padding=(8, 6),
-                     font=("Segoe UI Semibold", 9))
+                     font=ui_bold(9))
         st.map("Treeview.Heading", background=[("active", PAGE)])
         st.map("Treeview", background=[("selected", SELECT)], foreground=[("selected", INK)])
         st.configure("Vertical.TScrollbar", background="#dcdcdc", troughcolor=PAGE, bordercolor=PAGE,
@@ -433,7 +482,7 @@ class App(tk.Tk):
         top.pack(fill="x")
         ttk.Label(top, text="booktotree", style="Head.TLabel").pack(side="left")
         ttk.Label(top, text="records counter", style="Muted.TLabel",
-                  font=("Segoe UI", 11)).pack(side="left", padx=(8, 0), pady=(4, 0))
+                  font=ui(11)).pack(side="left", padx=(8, 0), pady=(4, 0))
         # Closing the window only hides it, so stopping the app needs its own button.
         ttk.Button(top, text="Quit", command=self.destroy).pack(side="right", padx=(8, 0))
         self.check_btn = ttk.Button(top, text="Check now", style="Accent.TButton", command=self.check_now)
@@ -608,7 +657,12 @@ class App(tk.Tk):
         frame = ttk.Frame(parent)
         frame.pack(fill="both", expand=True)
         tree = ttk.Treeview(frame, columns=[c[0] for c in cols], show="headings")
+        # The widths were set for Segoe UI. Other fonts are wider, so there a
+        # column is widened when its heading would be cut short.
+        fit = None if WINDOWS else tkfont.Font(font=ui_bold(9)).measure
         for key, text, width, anchor in cols:
+            if fit:
+                width = max(width, fit(text) + 24)   # the heading's own padding and border
             tree.heading(key, text=text, anchor=anchor)
             tree.column(key, width=width, anchor=anchor, stretch=(key in ("title", "problem")))
         tree.tag_configure("stripe", background="#fafafa")
@@ -638,6 +692,11 @@ class App(tk.Tk):
         self.flag_vars = {}
         self.autostart_var = tk.BooleanVar()
         needs_tray = "" if pystray else "  (needs: pip install pystray)"
+        can_notify = bool(pystray or NOTIFY_SEND)
+        needs_notify = "" if can_notify else needs_tray
+        has_tray = bool(pystray) and tray_host()
+        if pystray and not has_tray:
+            needs_tray = "  (needs a system tray)"
         row = [0]
 
         def heading(text):
@@ -673,9 +732,10 @@ class App(tk.Tk):
         number("max_book_individuals", "Largest book to grab (individuals, 0 = any)")
         heading("Running")
         switch("show_widget", "Show the floating panel with today's and this week's progress")
-        switch("notify_on_grab", "Notify me when a book is grabbed" + needs_tray, bool(pystray))
-        switch("close_to_tray", "Keep running by the clock when I close the window" + needs_tray, bool(pystray))
-        switch(None, "Start when I sign in to Windows", bool(core.startup_file()), self.autostart_var)
+        switch("notify_on_grab", "Notify me when a book is grabbed" + needs_notify, can_notify)
+        switch("close_to_tray", "Keep running by the clock when I close the window" + needs_tray, has_tray)
+        switch(None, "Start when I sign in to Windows" if WINDOWS else "Start when I sign in",
+               bool(core.startup_file()), self.autostart_var)
         ttk.Button(left, text="Save settings", style="Accent.TButton", command=self.save_settings).grid(
             row=row[0], column=0, sticky="w", pady=(16, 0))
 
@@ -699,9 +759,9 @@ class App(tk.Tk):
         ttk.Label(right, text="Alerts and live updates", style="Section.TLabel").pack(anchor="w", pady=(16, 2))
         for key, label, usable in (
                 ("notify_hold_expiry", "Warn me when a hold has under %d hours left" % core.HOLD_WARNING_HOURS,
-                 bool(pystray)),
-                ("notify_free_books", "Tell me when a book I could take comes free", bool(pystray)),
-                ("notify_follow_ups", "Tell me about new follow-ups on my work", bool(pystray)),
+                 can_notify),
+                ("notify_free_books", "Tell me when a book I could take comes free", can_notify),
+                ("notify_follow_ups", "Tell me about new follow-ups on my work", can_notify),
                 ("live_updates", "Check at once when the site reports a change", True)):
             var = tk.BooleanVar()
             box = ttk.Checkbutton(right, variable=var, text=label)
@@ -719,7 +779,7 @@ class App(tk.Tk):
                   style="Muted.TLabel").pack(anchor="w", pady=(0, 8))
         self.log_text = tk.Text(self.tab_log, wrap="word", state="disabled", bg=SURFACE, fg=INK,
                                 relief="flat", highlightthickness=1, highlightbackground=LINE,
-                                highlightcolor=LINE, padx=10, pady=8, font=("Consolas", 9))
+                                highlightcolor=LINE, padx=10, pady=8, font=(MONO, 9))
         self.log_text.pack(fill="both", expand=True)
 
     # ---------------------------- icon by the clock, floating panel, closing
@@ -730,6 +790,8 @@ class App(tk.Tk):
             image = make_icon()
             self._window_icon = ImageTk.PhotoImage(image)   # same icon on the taskbar
             self.iconphoto(True, self._window_icon)
+            if not tray_host():
+                return
             # The icon lives on its own thread: it only ever leaves a note in
             # the queue, and the window acts on it.
             menu = pystray.Menu(
@@ -740,13 +802,23 @@ class App(tk.Tk):
                 pystray.Menu.SEPARATOR,
                 pystray.MenuItem("Quit", lambda *_: self.q.put(("quit", None))))
             self.tray = pystray.Icon("booktotree", image, APP_NAME, menu)
-            self.tray.run_detached()
+            if LINUX:   # there the icon needs a loop of its own kept turning
+                threading.Thread(target=self.tray.run, daemon=True).start()
+            else:
+                self.tray.run_detached()
         except Exception:  # no icon is not a reason to fail to start
             self.tray = None
 
     def notify(self, title, message):
-        """A Windows notification, shown through the icon by the clock."""
-        if self.tray:
+        """A notification: on Windows through the icon by the clock, on
+        Linux through the desktop's own notifications."""
+        if NOTIFY_SEND:
+            try:
+                subprocess.run([NOTIFY_SEND, "--app-name=booktotree", "--icon=booktotree", "--", title, message],
+                               stdin=subprocess.DEVNULL, capture_output=True, timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        elif self.tray:
             try:
                 self.tray.notify(message, title)
             except Exception:
@@ -884,7 +956,8 @@ class App(tk.Tk):
         write_cfg(cfg)
         if self.autostart_var.get() != core.autostart_enabled():
             if not core.set_autostart(self.autostart_var.get()):
-                messagebox.showerror("Settings", "Could not change the Windows Startup folder.")
+                messagebox.showerror("Settings", "Could not change the Windows Startup folder." if WINDOWS
+                                     else "Could not change the desktop's autostart folder.")
         self.load_settings()
         if self.next_at:
             self.next_at = time.time() + values["check_interval_minutes"] * 60
@@ -1041,7 +1114,7 @@ class App(tk.Tk):
         listbox = tk.Listbox(body, height=9, width=34, selectmode="extended", activestyle="none",
                              bg=SURFACE, fg=INK, relief="flat", highlightthickness=1,
                              highlightbackground=EDGE, highlightcolor=EDGE,
-                             selectbackground=SELECT, selectforeground=INK, font=("Segoe UI", 10))
+                             selectbackground=SELECT, selectforeground=INK, font=ui(10))
         listbox.grid(row=1, column=0, columnspan=2, sticky="ew")
         ttk.Label(body, text="Add a day (YYYY-MM-DD)").grid(row=2, column=0, sticky="w", pady=(10, 4))
         day_var = tk.StringVar(value=datetime.now().strftime("%Y-%m-%d"))

@@ -17,6 +17,7 @@
       <button id="btn-forward" class="icon nav-forward" title="Forward: the page you came back from (Alt+Right)" disabled>&#x2192;</button>
       <strong id="ai-name">Claude</strong>
       <span id="model-tag" class="tag" title="The model answering. Change it in Settings."></span>
+      <button id="auto-tag" class="auto-switch" title="Auto review: when on, the app makes the changes an answer asks for on the site itself, and lists them under the answer. Click to switch it on or off; Settings has the rest." hidden>Auto: off</button>
       <span class="spacer"></span>
       <button id="btn-history" class="icon" title="Earlier answers: everything Claude has told you, newest first, for every bucket">&#x2630;</button>
       <button id="btn-wrong" class="icon" title="Marked correct, but not correct: the earlier reviewer's answers the page does not bear out, each kept with the reason and a copy of the page">&#x2691;</button>
@@ -84,6 +85,13 @@
         <label class="check"><input type="checkbox" id="set-auto"> Ask as soon as I click a warning on the site</label>
         <label class="check"><input type="checkbox" id="set-autopages"> Let the assistant fetch the other pages it needs without asking me</label>
         <label class="check"><input type="checkbox" id="set-split"> Split double-page scans in two, so small print stays readable</label>
+        <div id="auto-box" hidden>
+          <h2>Auto review</h2>
+          <label class="check"><input type="checkbox" id="set-autoreview"> Make the changes on the site for me: move rows between groups, star the right value, take off a wrong parent or marriage</label>
+          <label class="check sub"><input type="checkbox" id="set-autojoin"> Also join a row to a person in another bucket (the site's "Elsewhere?")</label>
+          <label class="check sub"><input type="checkbox" id="set-autoanswer"> Also answer warnings for me: the OK button, or "Not ok, publish anyway" with a note. These are recorded on the site as your answers</label>
+          <p class="hint">With this on, an answer is acted on at once, as you, without asking first. Each change is read back from the site, listed under the answer with a way to put it back, and written to changes.jsonl. Marking a bucket reviewed, approving and rejecting stay with you.</p>
+        </div>
         <h2>Instructions for the assistant</h2>
         <p class="hint">Sent with every question. Paste your own review rules here, for example the instructions from your Claude project.</p>
         <textarea id="set-instructions" spellcheck="false"></textarea>

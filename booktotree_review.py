@@ -52,8 +52,12 @@ PORT = 47651
 UI_DIR = os.path.join(HERE, "review_ui")
 # Your instructions for Claude, your settings and past answers (git-ignored).
 DATA_DIR = os.path.join(HERE, "review_assistant")
-# The window's own browser profile and the page scans downloaded so far.
-LOCAL_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or HERE, "booktotree-review")
+# The window's own browser profile and the page scans downloaded so far: under
+# %LOCALAPPDATA% on Windows, ~/.local/share on Linux.
+LOCAL_BASE = os.environ.get("LOCALAPPDATA") or (
+    HERE if os.name == "nt" else
+    os.environ.get("XDG_DATA_HOME") or os.path.join(os.path.expanduser("~"), ".local", "share"))
+LOCAL_DIR = os.path.join(LOCAL_BASE, "booktotree-review")
 
 SETTINGS_JSON = os.path.join(DATA_DIR, "settings.json")
 INSTRUCTIONS_TXT = os.path.join(DATA_DIR, "instructions.txt")
@@ -64,7 +68,10 @@ MODELS = ("sonnet", "opus", "fable", "haiku")
 EFFORTS = ("", "low", "medium", "high", "xhigh")
 ASSISTANTS = {"claude": "Claude", "gemini": "Gemini"}
 DEFAULTS = {"model": "opus", "effort": "", "split_spreads": True, "panel_width": 430, "auto_ask": True,
-            "auto_pages": True, "assistant": "claude", "gemini_model": ""}
+            "auto_pages": True, "assistant": "claude", "gemini_model": "",
+            # auto review (see below): make the changes on the site, join across buckets, answer warnings
+            "auto_review": False, "auto_join": True, "auto_answer": False}
+FLAGS = ("split_spreads", "auto_ask", "auto_pages", "auto_review", "auto_join", "auto_answer")
 # Gemini answers through Google's Antigravity program (agy), which is an agent
 # with many tools. It needs one of them here: reading the page scans, which are
 # put in a folder of their own. Everything that can be refused is refused.
@@ -264,7 +271,7 @@ def read_settings():
         out["model"] = saved["model"]
     if saved.get("effort") in EFFORTS:
         out["effort"] = saved["effort"]
-    for flag in ("split_spreads", "auto_ask", "auto_pages"):
+    for flag in FLAGS:
         if isinstance(saved.get(flag), bool):
             out[flag] = saved[flag]
     if isinstance(saved.get("panel_width"), int):
@@ -436,8 +443,9 @@ class SiteError(Exception):
 
 
 def site_get(path, token, role, timeout=60):
-    """A GET to the site as the person signed in in the window. There is no
-    way to send data here on purpose: the panel only ever reads."""
+    """A GET to the site as the person signed in in the window. Reading is
+    all the panel does by itself; the one place anything is sent is site_put,
+    for auto review."""
     headers = {"Accept": "application/json", "Authorization": "Bearer " + token}
     if role:
         headers["X-Acting-Role"] = role
@@ -635,6 +643,8 @@ def bucket_findings(detail, report, earlier=None, also=()):
                             "bucket": (people.get(p) or {}).get("bucket") or ""} for p in involved],
                 "columns": f.get("columns") or [],
                 "modelReading": f.get("modelReading"),
+                "okReason": bool(f.get("okReason")),
+                "pick": [c for c in f.get("pick") or [] if isinstance(c, str)],
                 "marked": bool(mark),
                 "reviewer": f.get("key") in earlier,
                 "answeredBy": (earlier.get(f.get("key")) or {}).get("by") or "",
@@ -1154,6 +1164,629 @@ def gemini_models():
         return []
 
 
+# ------------------------------------------------------------ auto review
+# With "auto review" switched on in the settings, the merge review window
+# makes the changes itself where it used to only name them: it moves rows
+# between groups, stars the right value, takes off a wrong parent or marriage
+# and, if allowed, joins a row to a person in another bucket and answers
+# warnings. It does this by sending the site the requests the site's own
+# buttons send, as the person signed in, and nothing else: SITE_PUTS is the
+# whole list. Each change is read back from the site to see that it took, is
+# written to changes.jsonl, and can be put back from the panel. Marking a
+# bucket reviewed, approving and rejecting stay with the reviewer.
+AUTO_REVIEW = True          # the tree and extraction windows switch this off: they only read
+ACTIONS_HEADING = "Changes for the app to make"
+MAX_ACTIONS = 40
+SITE_PUTS = re.compile(r"/api/books/[^/?]+/buckets/(?:groups|join|cell-pick|drop-parent|drop-marriage|"
+                       r"inferred-parent|warning-check|warning-not-ok)\?key=[^&]*(?:&lean=1)?")
+SIGNED_OUT = "The site says you are signed out. Sign in again in the window."
+
+
+def site_put(path, body, token, role, timeout=120):
+    """One of the changes auto review may make, sent to the site as the
+    person signed in in the window. Returns what the site answered."""
+    if not SITE_PUTS.fullmatch(path):
+        raise SiteError("That is not a change auto review may make.")
+    if not token:
+        raise SiteError(SIGNED_OUT)
+    headers = {"Accept": "application/json", "Content-Type": "application/json", "Authorization": "Bearer " + token}
+    if role:
+        headers["X-Acting-Role"] = role
+    req = urllib.request.Request(SITE + path, data=json.dumps(body).encode("utf-8"), headers=headers, method="PUT")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        if e.code == 401:
+            raise SiteError(SIGNED_OUT)
+        said = ""
+        try:
+            data = json.loads(e.read().decode("utf-8", "replace"))
+            if isinstance(data, dict):
+                said = data.get("detail") or data.get("message") or ""
+                said = said if isinstance(said, str) else json.dumps(said, ensure_ascii=False)
+        except (ValueError, OSError):
+            pass
+        raise SiteError("The site refused it: %s" % said[:400] if said else "The site answered HTTP %s" % e.code)
+    except (urllib.error.URLError, OSError) as e:
+        raise SiteError("Could not reach the site (%s)" % getattr(e, "reason", e))
+    try:
+        data = json.loads(raw) if raw.strip() else {}
+    except ValueError:
+        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+# The site's page keeps its own copy of a bucket's group numbers and sends
+# the whole copy back when one is changed there. After auto review has changed
+# a bucket, the copy in a page that has not read the bucket again is out of
+# date, and sending it would quietly undo the changes. Such a save is refused
+# here (the one thing of the page's that is not passed on) until that page
+# has read the bucket again.
+_stale = {}       # {(second window?, book, bucket key): "working" | "changed"}
+BUCKET_CALL = re.compile(r"/api/books/([^/]+)/buckets/(detail|groups)$")
+STALE_SAVE = ("Auto review changed this bucket on the site, and this page still shows it as it was, so the group "
+              "change was not saved. Open the bucket again (pick it in the bucket list) and make the change then.")
+
+
+def mark_stale(book, key, state):
+    with _lock:
+        for lookup in (False, True):
+            if state:
+                _stale[(lookup, book, key)] = state
+            else:
+                _stale.pop((lookup, book, key), None)
+
+
+def stale_save(method, path, lookup):
+    """The words to refuse the page's request with, or None to pass it on."""
+    split = urllib.parse.urlsplit(path)
+    m = BUCKET_CALL.match(split.path)
+    if not m or method not in ("GET", "PUT"):
+        return None
+    key = urllib.parse.parse_qs(split.query, keep_blank_values=True).get("key", [None])[0]
+    item = (bool(lookup), urllib.parse.unquote(m.group(1)), key)
+    with _lock:
+        if method == "GET" and m.group(2) == "detail":
+            if _stale.get(item) == "changed":
+                del _stale[item]            # this page is reading the bucket afresh
+            return None
+        if method == "PUT" and m.group(2) == "groups" and item in _stale:
+            return STALE_SAVE
+    return None
+
+
+def _ids(text):
+    return [t for t in re.split(r"[\s,;]+", re.sub(r"[`'\"\[\]()*]", "", text or "")) if t and t.lower() != "and"]
+
+
+def read_action(line):
+    """One bullet of the "Changes for the app to make" section, or None."""
+    parts = [p.strip().strip("`* ").strip() for p in line.split("|", 2)]
+    if len(parts) < 2:
+        return None
+    verb = re.sub(r"\s+", " ", re.sub(r"[^a-z ]", "", parts[0].lower())).strip()
+    first, second = parts[1], parts[2] if len(parts) > 2 else ""
+    number = lambda text: int(re.search(r"\d+", text).group()) if re.search(r"\d+", text) else None
+    if verb == "group":
+        to = re.sub(r"(?i)\bgroup\b|[#.]", "", second).strip().lower()
+        if _ids(first) and (to == "new" or to.isdigit()):
+            return {"do": "group", "records": _ids(first), "to": "new" if to == "new" else int(to)}
+    elif verb == "join":
+        if len(_ids(first)) == 1 and len(_ids(second)) == 1:
+            return {"do": "join", "record": _ids(first)[0], "other": _ids(second)[0]}
+    elif verb == "star":
+        column = re.sub(r"[`'\"*\s]", "", second)
+        if len(_ids(first)) == 1 and re.fullmatch(r"[A-Za-z0-9_]{1,60}", column):
+            return {"do": "star", "record": _ids(first)[0], "column": column}
+    elif verb == "remove parent":
+        role = re.sub(r"[^a-z]", "", second.lower())
+        if len(_ids(first)) == 1 and role in ("father", "mother"):
+            return {"do": "parent", "record": _ids(first)[0], "role": role}
+    elif verb == "not parent":
+        if len(_ids(first)) == 1 and len(_ids(second)) == 1:
+            return {"do": "inferred", "child": _ids(first)[0], "parent": _ids(second)[0]}
+    elif verb == "remove marriage":
+        if len(_ids(first)) == 1 and number(second) is not None:
+            return {"do": "marriage", "record": _ids(first)[0], "slot": number(second)}
+    elif verb in ("ok", "not ok"):
+        if number(first) is not None:
+            return {"do": "ok" if verb == "ok" else "notok", "warning": number(first),
+                    "note": second.replace("**", "").strip()[:1000]}
+    return None
+
+
+ACTIONS_HEAD = re.compile(r"(?i)^[ \t]*(?:#{1,6}[ \t]*)?[*_]{0,2}%s[*_]{0,2}[ \t]*:?[ \t]*[*_]{0,2}[ \t]*$"
+                          % re.escape(ACTIONS_HEADING))
+OTHER_HEAD = re.compile(r"(?i)^[ \t]*(?:#{1,6}[ \t]*)?[*_]{0,2}(?:%s|%s)[*_]{0,2}[ \t]*:?[ \t]*[*_]{0,2}[ \t]*$"
+                        % (re.escape(WRONG_HEADING), re.escape(NOTES_HEADING)))
+
+
+def split_actions(answer):
+    """(the answer without its "Changes for the app to make" section,
+    [the changes], [bullets there that could not be read])."""
+    lines = (answer or "").split("\n")
+    start = next((i for i, line in enumerate(lines) if ACTIONS_HEAD.match(line)), None)
+    if start is None:
+        return answer, [], []
+    actions, unread, end = [], [], start + 1
+    while end < len(lines):
+        line = lines[end]
+        bare = re.sub(r"^\s*(?:[-*•]|\d+[.)])\s+", "", line).strip()
+        if OTHER_HEAD.match(line) or NEED_PAGES.match(line) or re.match(r"\s*#", line):
+            break
+        action = read_action(bare) if bare else None
+        if action:
+            actions.append(action)
+        elif "|" in bare:
+            unread.append(bare[:200])
+        elif bare and not re.fullmatch(r"(?i)[*_(]*(?:none|nothing|no changes)[*_).]*", bare):
+            break                            # ordinary text: the section is over
+        end += 1
+    text = "\n".join(lines[:start] + lines[end:])
+    return re.sub(r"\n{3,}", "\n\n", text).strip("\n"), actions, unread
+
+
+def tidy_groups(plan):
+    """Group numbers 1, 2, 3 ... in the order they had, as the site renumbers them."""
+    order = sorted({n for n in plan.values()})
+    if order == list(range(1, len(order) + 1)):
+        return dict(plan)
+    rank = {n: i + 1 for i, n in enumerate(order)}
+    return {k: rank[n] for k, n in plan.items()}
+
+
+def _split_into_sets(groups):
+    sets = {}
+    for rid, n in groups.items():
+        sets.setdefault(n, set()).add(rid)
+    return {frozenset(s) for s in sets.values()}
+
+
+def auto_text(detail, picked, inferred, may):
+    """What a question says when auto review is on: what the app can change,
+    the exact form to ask for it in, and the ids that form needs."""
+    stars = [{"id": r.get("id"), "cols": r["cols"]} for r in detail.get("records") or []
+             if isinstance(r.get("cols"), dict) and r["cols"]]
+    marriages = [{"groupNumber": g.get("groupNumber"), "marriages": g["marriageFacts"],
+                  "removed": g.get("droppedMarriages") or []}
+                 for g in detail.get("groups") or [] if g.get("marriageFacts")]
+    parents_off = [{"groupNumber": g.get("groupNumber"), "removed": g["droppedParents"]}
+                   for g in detail.get("groups") or [] if g.get("droppedParents")]
+    cuts = [{k: p.get(k) for k in ("child", "childName", "parent", "parentName", "role") if p.get(k)}
+            for p in inferred or [] if isinstance(p, dict) and p.get("child") and p.get("parent")]
+    dump = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    forms = [
+        "- group | <row id>, <row id> | <group number>   puts those rows in that existing group, as one person "
+        "with the rows already there",
+        "- group | <row id>, <row id> | new   splits those rows off, together, as one new person",
+        "- star | <row id> | <column>   publishes that row's value for the person the row belongs to. <column> is "
+        "a column name from that row's entry in STARS below",
+        "- remove parent | <row id> | father   (or mother) takes the published father or mother off the person "
+        "that row belongs to, when the book gives that person no such parent",
+    ]
+    if cuts:
+        forms.append("- not parent | <child id> | <parent id>   cuts a parent the tree inferred; both ids come "
+                     "from INFERRED PARENTS below")
+    if marriages:
+        forms.append("- remove marriage | <row id> | <marriage number>   takes a marriage off the person that row "
+                     "belongs to; the number is its \"slot\" in MARRIAGES below")
+    if may.get("join"):
+        forms.append("- join | <row id> | <other id>   the site's \"Elsewhere?\": the row here and a person kept in "
+                     "another bucket are one person. <other id> is the id of a person a warning above names who "
+                     "is in another bucket. A wrong join is hard to undo: only when the pages show one person")
+    if may.get("answer") and picked:
+        forms += ["- ok | warning <N> | <reason>   presses that warning's OK button, with its label as given "
+                  "above. The reason is one sentence a lead will read; it is needed where the warning above says "
+                  "its OK button asks for one, and may be left empty otherwise",
+                  "- not ok | warning <N> | <note>   answers \"Not ok, publish anyway\" with that note: one or two "
+                  "sentences saying what the book prints and why it cannot be fixed"]
+    lines = [
+        "AUTO REVIEW IS ON. The app makes changes on the site itself, as the reviewer, as soon as you have "
+        "answered; the reviewer is not asked first. So decide as carefully as if you pressed the buttons "
+        "yourself. Ask for a change only when a scan you were sent shows it is right. When you are unsure, when "
+        "the fix is not one of the kinds below, or when the page that would settle it was not sent (ask for it "
+        "with NEED PAGES, and ask for no changes in that answer), ask for no change and tell the reviewer what "
+        "to do instead.",
+        "",
+        "End your answer with a section headed exactly \"%s\", one bullet for each change, each in exactly one "
+        "of these forms. A row id is the \"id\" of a row in RECORDS, copied exactly:" % ACTIONS_HEADING,
+    ] + forms + [
+        "Group changes are made first, then the others in the order you list them. Leave the section out when "
+        "there is nothing for the app to change. Put it after the rest of your answer, before any \"%s\" or "
+        "\"%s\" section." % (WRONG_HEADING, NOTES_HEADING),
+        "",
+        "In the answer itself, write \"What I changed\" where you would have written \"What to do\": the same "
+        "changes in plain words, each with the page that shows it is right. After it, when something is left, "
+        "write \"Left for you\": what the reviewer still has to do themselves. %s Marking the bucket reviewed is "
+        "always theirs." % ("" if may.get("answer") else
+                            "Answering a warning (its OK button, or \"Not ok, publish anyway\") is theirs too: "
+                            "say which to press and why."),
+        "",
+        "STARS - for each row, the fields that have a star and the column name of each:",
+        dump(stars),
+    ]
+    if marriages:
+        lines += ["", "MARRIAGES - what each person (group) publishes, and the slots already removed:",
+                  dump(marriages)]
+    if parents_off:
+        lines += ["", "PARENTS already removed, by group:", dump(parents_off)]
+    if cuts:
+        lines += ["", "INFERRED PARENTS - with the ids \"not parent\" needs:", dump(cuts)]
+    for i, f in enumerate(picked, 1):
+        needs = []
+        if f.get("okReason"):
+            needs.append("its OK button asks for a reason")
+        if f.get("pick"):
+            needs.append("before its OK button, these fields need a star: %s"
+                         % ", ".join(str(c) for c in f["pick"]))
+        if needs:
+            lines.append("Warning %d: %s." % (i, "; ".join(needs)))
+    return "\n".join(lines)
+
+
+def bucket_now_text(detail):
+    """The bucket as it stands, for a follow-up asked after changes were made."""
+    groups = [dict({k: g[k] for k in ("groupNumber", "canonicalId", "size", "publishedName") if k in g},
+                   **({"picks": g["picks"]} if g.get("picks") else {})) for g in detail.get("groups") or []]
+    records = [{k: r[k] for k in ("id", "name", "page", "groupNumber", "inBucket") if k in r}
+               for r in detail.get("records") or []]
+    dump = lambda value: json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return ("THE BUCKET NOW, after the changes made in this conversation (group numbers may have changed; row "
+            "ids have not):\nGROUPS: %s\nROWS: %s" % (dump(groups), dump(records)))
+
+
+class Changer:
+    """Makes the changes one answer asks for on one bucket, reads each back
+    from the site, and keeps what is needed to put them back."""
+
+    def __init__(self, book, key, token, role, asked=(), known=(), may=None, stopped=lambda: False):
+        self.book, self.key, self.token, self.role = book, key, token, role
+        self.asked = list(asked)          # the warnings the question numbered
+        self.known = {str(p): p for p in known}      # ids of people the bucket's warnings name
+        self.may = may or {}
+        self.stopped = stopped
+        self.items = []                   # [{"text", "state": done | same | failed | skipped, "why"}]
+        self.undo = []                    # what takes the changes back, in the order they were made
+        self.detail = {}
+        self.records, self.groups = {}, {}
+
+    # -- the site
+    def read(self):
+        self.detail = bucket_detail(self.book, self.key, self.token, self.role)
+        self.records = {str(r.get("id")): r for r in self.detail.get("records") or [] if r.get("id") is not None}
+        self.groups = {g.get("groupNumber"): g for g in self.detail.get("groups") or []}
+
+    def put(self, what, body, lean=False):
+        path = "/api/books/%s/buckets/%s?key=%s%s" % (q(self.book), what, q(self.key), "&lean=1" if lean else "")
+        answer = site_put(path, body, self.token, self.role)
+        log("auto review: %s on %s / %s" % (what, self.book, self.key))
+        return answer
+
+    # -- words for the panel
+    def name(self, rid):
+        r = self.records.get(str(rid)) or {}
+        who = str(r.get("name") or "").strip() or "row %s" % rid
+        return "%s (page %s)" % (who, r["page"]) if r.get("page") else who
+
+    def names(self, ids):
+        words = [self.name(i) for i in ids]
+        return words[0] if len(words) == 1 else ", ".join(words[:-1]) + " and " + words[-1]
+
+    def note(self, text, state, why=""):
+        self.items.append({"text": text, "state": state, "why": why})
+        return state == "done"
+
+    def group_of(self, rid):
+        r = self.records.get(str(rid))
+        g = self.groups.get(r.get("groupNumber")) if r else None
+        return r, g
+
+    # -- the changes
+    def run(self, actions):
+        actions = actions[:MAX_ACTIONS]
+        self.read()
+        moves = [a for a in actions if a["do"] == "group"]
+        if moves:
+            self.regroup(moves)
+        steps = {"join": self.join, "star": self.star, "parent": self.parent, "inferred": self.inferred,
+                 "marriage": self.marriage, "ok": self.answer, "notok": self.answer}
+        for a in actions:
+            if a["do"] == "group":
+                continue
+            if self.stopped():
+                self.note("The rest was not done", "skipped", "you pressed Stop")
+                break
+            try:
+                steps[a["do"]](a)
+            except SiteError as e:
+                self.note(self.words(a), "failed", str(e))
+
+    def words(self, a):
+        """A change in plain words, for when it could not be made."""
+        kind = a["do"]
+        if kind == "join":
+            return "Join %s to the person in another bucket" % self.name(a["record"])
+        if kind == "star":
+            return "Star %s for %s" % (a["column"].replace("_", " "), self.name(a["record"]))
+        if kind == "parent":
+            return "Remove the %s of %s" % (a["role"], self.name(a["record"]))
+        if kind == "inferred":
+            return "Cut an inferred parent"
+        if kind == "marriage":
+            return "Remove marriage %s of %s" % (a["slot"], self.name(a["record"]))
+        return "Answer warning %s" % a.get("warning")
+
+    def regroup(self, moves):
+        before = {rid: r.get("groupNumber") for rid, r in self.records.items()}
+        plan, top = dict(before), max([n for n in before.values() if isinstance(n, int)] or [0])
+        wanted = []
+        for a in moves:
+            ids, to = [str(i) for i in a["records"]], a["to"]
+            text = ("Split %s off as a new person" if to == "new" else "Moved %s into group " + str(to)) \
+                % self.names(ids)
+            gone = [i for i in ids if i not in plan]
+            if gone:
+                self.note(text, "failed", "no row %s in this bucket" % ", ".join(gone))
+                continue
+            if to != "new" and to not in set(before.values()):
+                self.note(text, "failed", "this bucket has no group %s" % to)
+                continue
+            if to == "new":
+                alone = {i for i, n in plan.items() if n == plan[ids[0]]} == set(ids)
+                if alone:
+                    self.note(text, "same", "they are already a person of their own")
+                    continue
+                top += 1
+                to = top
+            elif all(plan[i] == to for i in ids):
+                self.note(text, "same", "already in group %s" % to)
+                continue
+            for i in ids:
+                plan[i] = to
+            wanted.append((text, ids))
+        final = tidy_groups(plan)
+        if not wanted or _split_into_sets(final) == _split_into_sets(before):
+            for text, _ids_ in wanted:
+                self.note(text, "same", "the groups already were this way")
+            return
+        try:
+            self.put("groups", {"assignments": [{"id": self.records[rid]["id"], "group": final[rid]}
+                                                for rid in self.records]}, lean=True)
+            self.read()
+        except SiteError as e:
+            for text, _ids_ in wanted:
+                self.note(text, "failed", str(e))
+            return
+        now = {rid: r.get("groupNumber") for rid, r in self.records.items() if rid in final}
+        took = _split_into_sets(now) == _split_into_sets(final)
+        for text, ids in wanted:
+            together = len({now.get(i) for i in ids}) == 1
+            if took and together:
+                number = now.get(ids[0])
+                self.note(re.sub(r"into group \d+$", "into group %s" % number, text)
+                          + (" (group %s)" % number if text.startswith("Split") else ""), "done")
+            else:
+                self.note(text, "failed", "the site did not keep it")
+        if took:
+            self.undo.append({"do": "groups", "before": before})
+
+    def join(self, a):
+        text = self.words(a)
+        if not self.may.get("join"):
+            return self.note(text, "skipped", "joining across buckets is switched off in the settings")
+        rid, other = str(a["record"]), str(a["other"])
+        if rid not in self.records:
+            return self.note(text, "failed", "no row %s in this bucket" % rid)
+        if other in self.records:
+            return self.note(text, "failed", "that person is already listed in this bucket: it is a group change")
+        if other not in self.known:
+            return self.note(text, "failed", "%s is not a person the site's warnings name here" % other)
+        here = set(self.records)
+        self.put("join", {"recordId": self.records[rid]["id"], "otherRecordId": self.known[other]}, lean=True)
+        self.read()
+        came = [i for i in self.records if i not in here]
+        r, _g = self.group_of(rid)
+        joined = bool(came) and all(self.records[i].get("groupNumber") == r.get("groupNumber") for i in came)
+        if not joined:
+            return self.note(text, "failed", "the site did not keep it")
+        self.undo.append({"do": "unjoin", "came": came})
+        return self.note("Joined %s to %s, from another bucket (group %s)"
+                         % (self.name(rid), self.names(came), r.get("groupNumber")), "done")
+
+    def star(self, a):
+        rid, column = str(a["record"]), a["column"]
+        r, g = self.group_of(rid)
+        if not r or not g:
+            return self.note(self.words(a), "failed", "no row %s in this bucket" % rid)
+        cols = r.get("cols") if isinstance(r.get("cols"), dict) else {}
+        if column not in cols.values() and column in cols:
+            column = cols[column]              # the field's name was given for its column
+        text = "Starred %s from %s" % (column.replace("_id", "").replace("_", " "), self.name(rid))
+        if column not in cols.values():
+            return self.note(text, "failed", "that row has no star for %s" % column)
+        was = (g.get("picks") or {}).get(column)
+        if was is not None and str(was) == rid:
+            return self.note(text, "same", "it was starred already")
+        self.put("cell-pick", {"groupId": g.get("canonicalId"), "column": column, "sourceId": r["id"]})
+        self.read()
+        _r, now = self.group_of(rid)
+        if str(((now or {}).get("picks") or {}).get(column)) != rid:
+            return self.note(text, "failed", "the site did not keep it")
+        self.undo.append({"do": "star", "record": rid, "column": column, "was": was})
+        return self.note(text, "done")
+
+    def parent(self, a):
+        rid, role = str(a["record"]), a["role"]
+        r, g = self.group_of(rid)
+        text = "Removed the %s of %s" % (role, self.name(rid))
+        if not r or not g:
+            return self.note(text, "failed", "no row %s in this bucket" % rid)
+        if role in (g.get("droppedParents") or []):
+            return self.note(text, "same", "it was removed already")
+        self.put("drop-parent", {"groupId": g.get("canonicalId"), "role": role, "dropped": True})
+        self.read()
+        _r, now = self.group_of(rid)
+        if role not in ((now or {}).get("droppedParents") or []):
+            return self.note(text, "failed", "the site did not keep it")
+        self.undo.append({"do": "parent", "record": rid, "role": role})
+        return self.note(text, "done")
+
+    def marriage(self, a):
+        rid, slot = str(a["record"]), a["slot"]
+        r, g = self.group_of(rid)
+        if not r or not g:
+            return self.note(self.words(a), "failed", "no row %s in this bucket" % rid)
+        facts = [f for f in g.get("marriageFacts") or [] if isinstance(f, dict)]
+        fact = next((f for f in facts if f.get("slot") == slot), None)
+        spouse = str((fact or {}).get("spouseName") or (fact or {}).get("spouseId") or "").strip()
+        text = "Removed the marriage of %s%s" % (self.name(rid), " to %s" % spouse if spouse else " (number %s)" % slot)
+        if facts and not fact:
+            return self.note(text, "failed", "that person has no marriage %s" % slot)
+        if slot in (g.get("droppedMarriages") or []):
+            return self.note(text, "same", "it was removed already")
+        self.put("drop-marriage", {"groupId": g.get("canonicalId"), "slot": slot, "dropped": True})
+        self.read()
+        _r, now = self.group_of(rid)
+        if slot not in ((now or {}).get("droppedMarriages") or []):
+            return self.note(text, "failed", "the site did not keep it")
+        self.undo.append({"do": "marriage", "record": rid, "slot": slot})
+        return self.note(text, "done")
+
+    def inferred(self, a):
+        child, parent = str(a["child"]), str(a["parent"])
+        pair = self.may.get("cuts", {}).get((child, parent))
+        if not pair:
+            return self.note("Cut an inferred parent", "failed",
+                             "%s is not a parent the tree inferred for %s" % (parent, child))
+        text = "Cut %s as %s of %s" % (pair.get("parentName") or parent, pair.get("role") or "parent",
+                                      pair.get("childName") or child)
+        self.put("inferred-parent", {"child": pair["child"], "parent": pair["parent"], "cut": True, "note": ""})
+        self.undo.append({"do": "inferred", "child": pair["child"], "parent": pair["parent"]})
+        return self.note(text, "done")
+
+    def answer(self, a):
+        ok = a["do"] == "ok"
+        finding = self.asked[a["warning"] - 1] if 0 < a["warning"] <= len(self.asked) else None
+        label = ((finding or {}).get("okLabel") or "This is correct") if ok else "Not ok, publish anyway"
+        text = "Answered \"%s\" to: %s" % (label, ((finding or {}).get("text") or "warning %s" % a["warning"])[:160])
+        if not self.may.get("answer"):
+            return self.note(text, "skipped", "answering warnings is switched off in the settings")
+        if not finding:
+            return self.note(text, "failed", "the question had no warning %s" % a["warning"])
+        if any(i["state"] == "failed" for i in self.items):
+            return self.note(text, "skipped", "a change before it could not be made, so it is left for you")
+        if finding.get("marked"):
+            return self.note(text, "same", "it was answered already")
+        if not ok and finding["key"] in (self.may.get("refused") or {}):
+            return self.note(text, "failed", self.may["refused"][finding["key"]])
+        note = a.get("note") or ""
+        letters = len(re.findall(r"[^\W\d_]", note))
+        if (not ok or finding.get("okReason")) and letters < max(1, int(self.may.get("noteMin") or 0)):
+            return self.note(text, "failed", "it needs a %s" % ("note" if not ok else "reason"))
+        if ok:
+            answer = self.put("warning-check", dict({"findingKey": finding["key"], "checked": True},
+                                                    **({"note": note} if note else {})))
+        else:
+            answer = self.put("warning-not-ok", {"findingKey": finding["key"], "notOk": True, "note": note})
+        self.undo.append({"do": a["do"], "key": finding["key"]})
+        refusal = (answer.get("notOk") or {}).get("refusal") if isinstance(answer.get("notOk"), dict) else ""
+        return self.note(text + (" - %s" % note if note else ""), "done", str(refusal or ""))
+
+    # -- putting it back
+    def take_back(self, steps):
+        """Undo what an earlier run made, newest first."""
+        self.read()
+        for step in reversed(steps):
+            kind = step["do"]
+            try:
+                if kind in ("ok", "notok"):
+                    body = {"findingKey": step["key"], "checked": False} if kind == "ok" else \
+                        {"findingKey": step["key"], "notOk": False, "note": ""}
+                    self.put("warning-check" if kind == "ok" else "warning-not-ok", body)
+                    self.note("Took the answer to a warning back", "done")
+                elif kind == "inferred":
+                    self.put("inferred-parent", {"child": step["child"], "parent": step["parent"], "cut": False,
+                                                 "note": ""})
+                    self.note("Put the inferred parent back", "done")
+                elif kind in ("star", "parent", "marriage"):
+                    r, g = self.group_of(step["record"])
+                    if not r or not g:
+                        self.note("Put back a change on row %s" % step["record"], "failed", "the row has gone")
+                        continue
+                    gid = g.get("canonicalId")
+                    if kind == "star":
+                        was = step.get("was")
+                        source = self.records[str(was)]["id"] if str(was) in self.records else None
+                        self.put("cell-pick", {"groupId": gid, "column": step["column"], "sourceId": source})
+                        self.note("Took the star off %s of %s" % (step["column"].replace("_", " "),
+                                                                  self.name(step["record"])), "done")
+                    elif kind == "parent":
+                        self.put("drop-parent", {"groupId": gid, "role": step["role"], "dropped": False})
+                        self.note("Put the %s of %s back" % (step["role"], self.name(step["record"])), "done")
+                    else:
+                        self.put("drop-marriage", {"groupId": gid, "slot": step["slot"], "dropped": False})
+                        self.note("Put the marriage of %s back" % self.name(step["record"]), "done")
+                    self.read()
+                elif kind in ("groups", "unjoin"):
+                    now = {rid: r.get("groupNumber") for rid, r in self.records.items()}
+                    plan, top = dict(now), max([n for n in now.values() if isinstance(n, int)] or [0])
+                    if kind == "unjoin":       # as the site does: the rows that came in become a person again
+                        for rid in step["came"]:
+                            if rid in plan:
+                                plan[rid] = top + 1
+                    else:
+                        before = step["before"]
+                        offset = max([n for n in before.values() if isinstance(n, int)] or [0])
+                        plan = {rid: before[rid] if rid in before else offset + n for rid, n in now.items()}
+                    final = tidy_groups(plan)
+                    if _split_into_sets(final) != _split_into_sets(now):
+                        self.put("groups", {"assignments": [{"id": self.records[rid]["id"], "group": final[rid]}
+                                                            for rid in self.records]}, lean=True)
+                        self.read()
+                    self.note("Put the groups back as they were" if kind == "groups"
+                              else "Split the joined rows off again", "done")
+            except SiteError as e:
+                self.note("Put back: %s" % kind, "failed", str(e))
+
+
+def changes_text(changes):
+    """What auto review did after an answer, in words, to keep with the answer."""
+    if not changes or not changes.get("items"):
+        return ""
+    marks = {"done": "Done", "same": "Already so", "failed": "NOT done", "skipped": "Left"}
+    lines = ["%s: %s%s" % (marks.get(i["state"], i["state"]), i["text"], " (%s)" % i["why"] if i.get("why") else "")
+             for i in changes["items"]]
+    return "\n\n**Changes the app made on the site**\n" + "\n".join("- " + line for line in lines)
+
+
+def changes_log(entry):
+    """Every change auto review made, kept beside the past answers."""
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(os.path.join(DATA_DIR, "changes.jsonl"), "a", encoding="utf-8") as f:
+            f.write(json.dumps(dict({"at": time.strftime("%Y-%m-%d %H:%M:%S")}, **entry), ensure_ascii=False) + "\n")
+    except OSError as e:
+        log("could not write changes.jsonl: %s" % e)
+
+
+def warnings_after(book, token, role, asked):
+    """What the site says now about the warnings a question was about."""
+    try:
+        report = site_get("/api/books/%s/tree-check" % q(book), token, role) or {}
+    except SiteError:
+        return []
+    with _lock:
+        _cache.pop(("check", book), None)
+    listed = {f.get("key") for check in report.get("checks") or [] for f in check.get("findings") or []}
+    checked = report.get("checked") if isinstance(report.get("checked"), dict) else {}
+    out = []
+    for f in asked:
+        state = "gone" if f["key"] not in listed else "answered" if checked.get(f["key"]) else "open"
+        out.append({"text": "[%s] %s" % (f.get("title") or "Warning", (f.get("text") or "")[:160]), "state": state})
+    return out
+
+
 class Chat:
     """One conversation with Claude or Gemini: the question about a bucket and
     any follow-ups. One process of the assistant serves the whole conversation."""
@@ -1184,13 +1817,18 @@ class Chat:
         self.workdir = None        # Gemini: the folder its page scans are put in
         self.tools_used = []       # Gemini: tools it used besides reading the scans
         self.turn_started = 0.0
+        self.auto = None           # auto review: what the app may change for this conversation, or None
+        self.opened = None         # the bucket the question was asked about, and as whom
+        self.made = {}             # auto review: {number of the answer: what takes its changes back}
+        self.changed = False       # auto review has changed the bucket since the question described it
 
     # -- state the panel reads
     def snapshot(self):
         with _lock:
             return {"id": self.id, "turns": [dict(t) for t in self.turns], "status": self.status,
                     "stage": self.stage, "error": self.error, "about": self.about, "model": self.model,
-                    "rev": self.rev, "assistant": self.engine, "assistantName": self.name}
+                    "rev": self.rev, "assistant": self.engine, "assistantName": self.name,
+                    "auto": bool(self.auto)}
 
     def _touch(self, **changes):
         with _lock:
@@ -1400,10 +2038,11 @@ class Chat:
             if answer is None and event.get("result"):
                 self._append(str(event["result"]))
                 answer = self.turns[-1]
-            wanted = []
+            wanted, actions, unread = [], [], []
             if answer is not None:
                 answer["done"] = True
                 answer["seconds"] = round((event.get("duration_ms") or 0) / 1000.0, 1)
+                answer["text"], actions, unread = split_actions(answer["text"])
                 answer["text"], asked_for = take_need_pages(answer["text"])
                 answer["text"], flagged = split_wrong(answer["text"])
                 kept = save_wrong(self, flagged)
@@ -1426,12 +2065,90 @@ class Chat:
                     wanted = []
                 else:
                     wanted = []
-            self._touch(status="idle", stage="")
+            # Auto review: make the changes the answer asks for. Not while more
+            # pages are on their way: the answer after them is the one to act on.
+            acting = bool(self.auto and self.opened and (actions or unread) and not self.stopped
+                          and answer is not None and not answer.get("fetching") and not answer.get("wants"))
+            if acting:
+                answer["changes"] = {"state": "working", "items": []}
+                self._touch(status="working", stage="Making the changes on the site")
+            else:
+                self._touch(status="idle", stage="")
+        if acting:
+            self._make_changes(answer, actions, unread)
         if answer is not None:
             save_answer(self, answer)
         if wanted:
             self.say("Here %s you asked for. Give your full answer now, verdict first."
                      % ("is the page" if len(wanted) == 1 else "are the pages"), wanted, auto=True)
+
+    def _changer(self):
+        opened = self.opened
+        with _lock:
+            token = SEEN.token if SEEN.token and SEEN.role == opened["role"] else opened["token"]
+        return Changer(opened["book"], opened["key"], token, opened["role"], self.asked,
+                       (self.auto or {}).get("known") or (), self.auto or {}, lambda: self.stopped)
+
+    def _make_changes(self, answer, actions, unread):
+        """Auto review: make the changes this answer asked for, on the site."""
+        book, key = self.opened["book"], self.opened["key"]
+        changer, error = self._changer(), ""
+        mark_stale(book, key, "working")
+        try:
+            changer.run(actions)
+        except SiteError as e:
+            error = str(e)
+        except Exception as e:       # a bug here must still end the wait, and say so
+            log("auto review failed: %r" % (e,))
+            error = "Something went wrong while making the changes (%s). Check the bucket on the site." \
+                % type(e).__name__
+        made = any(i["state"] == "done" for i in changer.items)
+        mark_stale(book, key, "changed" if made else None)
+        items = changer.items + [{"text": line, "state": "failed", "why": "this line could not be read"}
+                                 for line in unread]
+        after = warnings_after(book, changer.token, changer.role, self.asked) if made else []
+        with _lock:
+            number = self.turns.index(answer)
+            if changer.undo:
+                self.made[number] = changer.undo
+            answer["changes"] = {"state": "done", "items": items, "error": error, "made": made,
+                                 "canUndo": bool(changer.undo), "warnings": after,
+                                 "key": key, "name": (self.about or {}).get("name") or key}
+            self.changed = self.changed or made
+            self.status, self.stage = "idle", ""
+            self.rev += 1
+        changes_log({"book": book, "key": key, "name": (self.about or {}).get("name") or "", "asked": actions,
+                     "result": items, "error": error, "undo": changer.undo})
+
+    def take_back(self, number):
+        """Runs in its own thread: put back the changes made after one answer."""
+        with _lock:
+            steps = self.made.get(number)
+            answer = self.turns[number] if 0 <= number < len(self.turns) else None
+            if not steps or not answer or self.status == "working":
+                return
+            self.status, self.stage, self.stopped = "working", "Putting the changes back", False
+            self.rev += 1
+        book, key = self.opened["book"], self.opened["key"]
+        changer, error = self._changer(), ""
+        mark_stale(book, key, "working")
+        try:
+            changer.take_back(steps)
+        except SiteError as e:
+            error = str(e)
+        except Exception as e:
+            log("putting changes back failed: %r" % (e,))
+            error = "Something went wrong while putting the changes back (%s). Check the bucket on the site." \
+                % type(e).__name__
+        mark_stale(book, key, "changed")
+        with _lock:
+            self.made.pop(number, None)
+            answer["changes"].update(canUndo=False, undone={"items": changer.items, "error": error})
+            self.changed = True
+            self.status, self.stage = "idle", ""
+            self.rev += 1
+        changes_log({"book": book, "key": key, "name": (self.about or {}).get("name") or "", "putBack": steps,
+                     "result": changer.items, "error": error})
 
     def _scans(self, book, pages, token, role, settings):
         """The content blocks for these pages' scans."""
@@ -1459,6 +2176,9 @@ class Chat:
             self.engine = settings["assistant"] if settings.get("assistant") in ASSISTANTS else "claude"
             self.name = ASSISTANTS[self.engine]
             self._spawn(settings)          # starts up while the scans are fetched
+            self.opened = opened
+            if AUTO_REVIEW and opened and settings.get("auto_review"):
+                self.auto = {"join": bool(settings.get("auto_join")), "answer": bool(settings.get("auto_answer"))}
             token = (opened or {}).get("token") or SEEN.token
             role = (opened or {}).get("role") if opened else SEEN.role
             question = str(request.get("question") or "")
@@ -1491,6 +2211,16 @@ class Chat:
             if opened:
                 text = describe_bucket(summary, detail, findings, chosen, pages, selection, question,
                                        inferred, notes_for(book, detail))
+                if self.auto:
+                    self.auto["cuts"] = {(str(p.get("child")), str(p.get("parent"))): p for p in inferred
+                                         if isinstance(p, dict) and p.get("child") and p.get("parent")}
+                    rules = report.get("notOk") if isinstance(report.get("notOk"), dict) else {}
+                    self.auto["noteMin"] = rules.get("noteMin") or 0
+                    # warnings the site will not take "Not ok, publish anyway" for, and why
+                    self.auto["refused"] = {k: str((rules.get("reasons") or {}).get(v) or v)
+                                            for k, v in (rules.get("refused") or {}).items()}
+                    self.auto["known"] = [p["id"] for f in findings for p in f["people"]]
+                    text += "\n\n" + auto_text(detail, self.asked, inferred, self.auto)
             else:
                 title = book_title(book, token, role) if (book and token) else ""
                 text = describe_screen(title, str(request.get("screen") or ""), pages, selection, question,
@@ -1577,6 +2307,14 @@ class Chat:
                 self._touch(stage="Waiting for %s" % self.name)
                 if self.stopped:
                     return
+            if self.auto and self.changed and self.opened:
+                try:
+                    now = bucket_detail(self.opened["book"], self.opened["key"],
+                                        (SEEN.open_bucket() or {}).get("token") or SEEN.token or self.opened["token"],
+                                        self.opened["role"])
+                    text = bucket_now_text(now) + "\n\n" + ("REVIEWER'S FOLLOW-UP: " + text if not pages else text)
+                except SiteError:
+                    pass
             said = "REVIEWER'S FOLLOW-UP%s: %s" % (
                 " (the scan%s of page%s %s attached above)" % (
                     "" if len(pages) == 1 else "s", "" if len(pages) == 1 else "s",
@@ -1992,7 +2730,8 @@ def save_answer(chat, answer):
                          if t["role"] == "user" and not t.get("auto")), {})
         entry = {"at": time.strftime("%Y-%m-%d %H:%M"), "book": chat.about["book"], "key": chat.about["key"],
                  "name": chat.about["name"], "question": question.get("text") or "",
-                 "pages": list(chat.sent_pages) or question.get("pages") or [], "answer": answer["text"],
+                 "pages": list(chat.sent_pages) or question.get("pages") or [],
+                 "answer": answer["text"] + changes_text(answer.get("changes")),
                  "model": chat.model or "",
                  "findings": list(chat.finding_keys)}
         if answer.get("fetching"):
@@ -2231,6 +2970,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 raise SiteError("There is no conversation to continue. Ask again.")
             CHAT.say(str(data.get("text") or ""), data.get("pages"))
             return {"chat": CHAT.snapshot()}
+        if post and path == "/changes":
+            if not CHAT or not isinstance(data.get("undo"), int):
+                raise SiteError("There is nothing to put back.")
+            threading.Thread(target=CHAT.take_back, args=(data["undo"],), daemon=True).start()
+            time.sleep(0.2)          # so the answer already says it has begun
+            return {"chat": CHAT.snapshot()}
         if post and path == "/stop":
             if CHAT:
                 CHAT.stop()
@@ -2245,6 +2990,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return {"settings": read_settings(), "instructions": read_instructions(),
                     "isDefault": read_instructions().strip() == DEFAULT_INSTRUCTIONS.strip(),
                     "models": MODELS, "efforts": EFFORTS, "notes": self._notes(), "scans": scans_summary(),
+                    "canAct": AUTO_REVIEW,
                     "assistants": [{"id": k, "name": v, "found": bool(find_assistant(k))}
                                    for k, v in ASSISTANTS.items()],
                     "geminiModels": gemini_models()}
@@ -2258,7 +3004,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 changes["assistant"] = data["assistant"]
             if isinstance(data.get("gemini_model"), str) and re.fullmatch(r"[A-Za-z0-9._-]{0,80}", data["gemini_model"]):
                 changes["gemini_model"] = data["gemini_model"]
-            for flag in ("split_spreads", "auto_ask", "auto_pages"):
+            for flag in FLAGS:
                 if isinstance(data.get(flag), bool):
                     changes[flag] = data[flag]
             if isinstance(data.get("panel_width"), (int, float)):
@@ -2294,6 +3040,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
     # -- everything else goes to the site, untouched (but see scan_moved)
     def _forward(self):
         body = self._body()
+        refused = stale_save(self.command, self.path, self.lookup)
+        if refused:              # see _stale: the one request of the page's that is not passed on
+            log("held back a save of group numbers that would have undone auto review's changes")
+            return self._json({"detail": refused}, 409)
         opened = None if self.lookup else SEEN.note_request(self.command, self.path, self.headers)
         wanted = not self.lookup and SEEN.wants(self.command, self.path)     # read as it passes, never changed
         site = urllib.parse.urlsplit(SITE)
@@ -2397,7 +3147,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 class Server(http.server.ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = False
+    # Windows would let a second copy share the port. Elsewhere this only lets
+    # the window start again straight after it was closed.
+    allow_reuse_address = os.name != "nt"
 
 
 def start_server(port=PORT):
@@ -2414,7 +3166,14 @@ def find_browser():
         for root in roots:
             if root and os.path.isfile(os.path.join(root, tail)):
                 return os.path.join(root, tail)
-    return shutil.which("msedge") or shutil.which("chrome") or shutil.which("chromium")
+    for name in ("msedge", "chrome", "chromium",
+                 # as they are named on Linux
+                 "microsoft-edge", "microsoft-edge-stable", "google-chrome", "google-chrome-stable",
+                 "chromium-browser", "brave-browser"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
 
 
 def open_window(port):
@@ -2427,10 +3186,13 @@ def open_window(port):
         return None
     profile = os.path.join(LOCAL_DIR, "browser")
     os.makedirs(profile, exist_ok=True)
-    return subprocess.Popen([browser, "--app=" + address, "--user-data-dir=" + profile, "--no-first-run",
-                             "--no-default-browser-check", "--disable-background-mode",
-                             # its own clean profile: no extensions reading the pages or opening tabs
-                             "--disable-extensions", "--disable-sync", "--window-size=1560,960"])
+    args = [browser, "--app=" + address, "--user-data-dir=" + profile, "--no-first-run",
+            "--no-default-browser-check", "--disable-background-mode",
+            # its own clean profile: no extensions reading the pages or opening tabs
+            "--disable-extensions", "--disable-sync", "--window-size=1560,960"]
+    if os.name != "nt":   # the name Linux desktops match to the app's menu entry
+        args.append("--class=" + APP_NAME)
+    return subprocess.Popen(args)
 
 
 GONE_AFTER = 150     # seconds without a sign of life from the window's page

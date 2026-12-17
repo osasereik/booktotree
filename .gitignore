@@ -22,5 +22,6 @@ extract_assistant/
 *.tmp
 
 # Python
+.venv/
 __pycache__/
 *.pyc

@@ -88,6 +88,7 @@ import os
 import re
 import shutil
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -248,9 +249,11 @@ def days_off():
 
 # --------------------------------------------------------------- passwords
 # Passwords are kept in Windows Credential Manager (Control Panel > Credential
-# Manager > Windows Credentials), not in config.json. A password that an
-# older version left in config.json is moved across the first time it is
-# needed. On a computer without Credential Manager they stay in config.json.
+# Manager > Windows Credentials), not in config.json. On Linux they are kept
+# in the desktop's keyring (the "Passwords and Keys" app shows it), through
+# the secret-tool program. A password that an older version left in
+# config.json is moved across the first time it is needed. On a computer with
+# neither they stay in config.json.
 CRED_PREFIX = "booktotree"
 CRED_LABELS = {"password": "sign-in", "reviewer_password": "reviewer sign-in"}
 CRED_USER_KEYS = {"password": "username", "reviewer_password": "reviewer_username"}
@@ -294,13 +297,39 @@ def _cred_api():
     return _cred_cache["api"]
 
 
+def _keyring_tool():
+    """The secret-tool program, which reads and writes the desktop's keyring
+    on Linux, or None when there is none (and on Windows)."""
+    if "tool" not in _cred_cache:
+        _cred_cache["tool"] = None if os.name == "nt" else shutil.which("secret-tool")
+    return _cred_cache["tool"]
+
+
+def _keyring(action, key, secret=None):
+    """Run secret-tool for one password. Returns what it printed, or None
+    when it failed: no keyring on this computer, or nothing saved."""
+    args = [_keyring_tool(), action]
+    if action == "store":
+        args.append("--label=" + _cred_target(key))
+    args += ["service", CRED_PREFIX, "account", key]
+    try:
+        done = subprocess.run(args, input=(secret or "").encode("utf-8"), capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return done.stdout.decode("utf-8", "replace") if done.returncode == 0 else None
+
+
 def _cred_target(key):
     return "%s: %s" % (CRED_PREFIX, CRED_LABELS[key])
 
 
 def _cred_write(key, username, secret):
+    if not secret:
+        return False
+    if _keyring_tool():
+        return _keyring("store", key, secret) is not None
     found = _cred_api()
-    if not found or not secret:
+    if not found:
         return False
     ctypes, lib, CREDENTIAL = found
     blob = secret.encode("utf-16-le")
@@ -317,6 +346,8 @@ def _cred_write(key, username, secret):
 
 
 def _cred_read(key):
+    if _keyring_tool():
+        return _keyring("lookup", key) or None
     found = _cred_api()
     if not found:
         return None
@@ -334,6 +365,9 @@ def _cred_read(key):
 
 
 def _cred_delete(key):
+    if _keyring_tool():
+        _keyring("clear", key)
+        return
     found = _cred_api()
     if found:
         found[1].CredDeleteW(_cred_target(key), 1, 0)
@@ -341,6 +375,8 @@ def _cred_delete(key):
 
 def password_store():
     """Where passwords are kept on this computer, for showing to the user."""
+    if _keyring_tool():
+        return "the desktop keyring"
     return "Windows Credential Manager" if _cred_api() else "config.json"
 
 
@@ -364,7 +400,7 @@ def save_password(key, username, value):
         if key in cfg:
             del cfg[key]
             write_config(cfg)
-    else:  # no Credential Manager here: keep it in config.json as before
+    else:  # no Credential Manager or keyring here: keep it in config.json as before
         cfg[key] = value
         write_config(cfg)
 
@@ -426,13 +462,24 @@ def answer_other_copies(lock, on_show=None):
 
 # ------------------------------------------------------- start at sign-in
 def startup_file():
-    """The file in the Windows Startup folder that opens the window at
-    sign-in, or None on a computer that has no such folder."""
-    appdata = os.environ.get("APPDATA")
-    if os.name != "nt" or not appdata:
-        return None
-    return os.path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs",
-                        "Startup", "booktotree.cmd")
+    """The file that opens the window at sign-in: in the Windows Startup
+    folder, or on Linux in the desktop's autostart folder. None on a computer
+    that has neither."""
+    if os.name == "nt":
+        appdata = os.environ.get("APPDATA")
+        if not appdata:
+            return None
+        return os.path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs",
+                            "Startup", "booktotree.cmd")
+    if sys.platform.startswith("linux"):
+        base = os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")
+        return os.path.join(base, "autostart", "booktotree.desktop")
+    return None
+
+
+def _desktop_quote(text):
+    """One argument of the Exec line of a .desktop file."""
+    return '"%s"' % re.sub(r'(["`$\\])', r"\\\1", text).replace("%", "%%")
 
 
 def autostart_enabled():
@@ -446,7 +493,23 @@ def set_autostart(on):
     if not path:
         return not on
     try:
-        if on:
+        if on and os.name != "nt":
+            # Started with the Python that is running now: the one that has
+            # the window's packages.
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("[Desktop Entry]\n"
+                        "Type=Application\n"
+                        "Name=booktotree records counter\n"
+                        "Comment=Made by the booktotree records counter (Settings tab, \"Start when I sign in\"). "
+                        "Untick that box, or delete this file, to stop it.\n"
+                        "Exec=%s %s\n"
+                        "Path=%s\n"
+                        "Icon=booktotree\n"
+                        "Terminal=false\n"
+                        % (_desktop_quote(sys.executable),
+                           _desktop_quote(os.path.join(HERE, "booktotree_gui.py")), HERE))
+        elif on:
             with open(path, "w", encoding="utf-8", newline="\r\n") as f:
                 f.write("@echo off\n"
                         "rem Made by the booktotree records counter (Settings tab, \"Start when I\n"

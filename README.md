@@ -15,6 +15,36 @@ Needs Python 3.8+. The window's icon by the clock and its notifications need
 one package, `pip install pystray`; without it the window still works, but it
 stops checking when it is closed.
 
+## On Linux
+
+The programs were written on Windows. They also run on Linux (set up and
+tried on Fedora with GNOME).
+
+- Once, in a terminal in this folder: `./setup_linux.sh`. It installs what
+  the counter window needs (it asks for your password), makes the folder's
+  own Python in `.venv`, and adds the four programs to the applications menu.
+  Run it again if the folder is moved.
+- Start them from the applications menu (search for "booktotree"), or in a
+  terminal: `./booktotree.sh` for the counter window, `./booktotree.sh review`,
+  `./booktotree.sh tree`, `./booktotree.sh extract`, and
+  `./booktotree.sh console` for the counter without a window (add `--once`
+  for one check). `python booktotree_gui.py` on its own does not work there:
+  the system's Python does not have the window's packages, `.venv` does.
+- Passwords are kept in the desktop keyring (the "Passwords and Keys" app
+  shows them, as "booktotree: sign-in"), where Windows uses Credential
+  Manager.
+- GNOME has no place for an icon by the clock until its "AppIndicator and
+  KStatusNotifierItem Support" extension is on. The setup installs it and
+  switches it on, and it shows from the next log-in. Clicking the icon opens
+  its menu; "Open booktotree" is the first line. Without the icon, closing
+  the window stops the counter, so minimise it instead.
+- Notifications are the desktop's own, and work with or without the icon.
+- "Start when I sign in" on the Settings tab puts the counter in the
+  desktop's autostart folder (`~/.config/autostart/booktotree.desktop`).
+- The review windows open in Edge, Chrome or Chromium, and keep their
+  browser profile, page scans and log in `~/.local/share/booktotree-review`
+  (`-tree`, `-extract`) where Windows uses `%LOCALAPPDATA%`.
+
 ## While it is running
 
 - A small dark panel stays on top of other windows and shows today's hours
@@ -242,6 +272,47 @@ two facing pages is sent as two halves so small print stays readable.
 - With an answer on screen, drag the bar between the warnings and the answer
   to give either more room; double-click it to go back to the automatic size.
 
+## Auto review: the changes made for you
+
+Off until you switch it on, and only in this window (`./booktotree.sh review`,
+"booktotree merge review" in the applications menu): the tree and extraction
+windows still only read. The switch is the **Auto: off** button at the top of
+the panel, beside the model's name; click it and it turns blue and reads
+**Auto: on**. The settings (the gear) have the same switch and its two extra
+choices. With it on, an answer is acted on at once, as you, without asking
+first.
+
+- **What it does on the site.** Moves rows to another group or splits them
+  off as a new person; stars the right value (a father, a mother, a date, a
+  place); takes off a parent the book does not give ("Remove"), a parent the
+  tree inferred ("Not their parent") or a marriage that is not theirs. With
+  its own tick, on to begin with: joins a row to a person in another bucket
+  ("Elsewhere?"). With its own tick, off to begin with: answers a warning,
+  with its OK button or with "Not ok, publish anyway" and a note. Those
+  answers are recorded on the site under your name, as if you had pressed
+  the button.
+- **What it leaves to you.** Marking a bucket reviewed, approving, rejecting,
+  correcting a page, and anything the assistant is not sure of: that it
+  still tells you, under "Left for you".
+- **Under the answer** a box lists each change: done, not needed, or NOT
+  done and why. Each one is read back from the site before it counts as
+  done. The box also says whether the site still lists the warning, and has
+  **Put these changes back**, which returns the groups, stars and answers to
+  what they were before that answer.
+- A warning is only answered when every change before it in the same answer
+  went through, and never for a kind the site refuses "Not ok" for.
+- The site's page then reads the bucket again by itself. If it cannot, the
+  box says so: pick the bucket again in the site's bucket list. Until the
+  page has read it, a group change made on the page is refused instead of
+  saved, because the page would send its old group numbers and undo the
+  changes.
+- Everything it did is kept in `review_assistant/changes.jsonl`, and with the
+  answer in the list of earlier answers.
+- It sends the site the same requests the site's own buttons send, and only
+  those eight kinds; nothing else can be sent.
+- It is the assistant's reading of the page, acted on. Look at the box after
+  each answer, and at the bucket before you mark it reviewed.
+
 ## When the earlier reviewer marked something correct that is not
 
 For a lead checking a first reviewer's work. On the site such a warning reads
@@ -312,9 +383,9 @@ For a lead checking a first reviewer's work. On the site such a warning reads
   is not. So the window fetches the scan from where the site pointed and
   gives the page that picture. It is the same picture, and nothing is sent
   to the site that would not be sent otherwise.
-- The panel only ever reads from the site (the bucket, the warning report,
-  the scans). It cannot change anything there; you act on Claude's advice
-  yourself, in the site.
+- Unless auto review is switched on (see above), the panel only ever reads
+  from the site (the bucket, the warning report, the scans). It cannot
+  change anything there; you act on Claude's advice yourself, in the site.
 - Your sign-in is held in memory while the window is open and never written
   to disk.
 - A page scan is downloaded the first time a question needs it and saved in

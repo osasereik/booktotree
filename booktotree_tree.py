@@ -38,7 +38,7 @@ import booktotree_review as rv
 
 PORT = 47652
 DATA_DIR = os.path.join(rv.HERE, "tree_assistant")      # settings, instructions, earlier answers (git-ignored)
-LOCAL_DIR = os.path.join(os.environ.get("LOCALAPPDATA") or rv.HERE, "booktotree-tree")   # the window's own browser profile
+LOCAL_DIR = os.path.join(rv.LOCAL_BASE, "booktotree-tree")   # the window's own browser profile
 REVIEW_DATA, REVIEW_LOCAL = rv.DATA_DIR, rv.LOCAL_DIR   # the review window's folders: scans and book notes are shared
 ROW_PAGES = 4        # pages whose records are read for one question
 MAX_RELATIVES = 40   # relatives listed in full in one question
@@ -847,6 +847,7 @@ def install():
     """Point the review window's program at tree review. Everything it does
     stays as it is; only what it follows, says and where it keeps things changes."""
     rv.PORT = PORT
+    rv.AUTO_REVIEW = False            # auto review is the merge review window's alone
     rv.APP_NAME = "booktotree-tree"
     rv.DATA_DIR, rv.LOCAL_DIR = DATA_DIR, LOCAL_DIR
     rv.SETTINGS_JSON = os.path.join(DATA_DIR, "settings.json")
