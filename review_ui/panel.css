@@ -27,9 +27,19 @@ body.collapsed #panel, body.collapsed #grip { display: none; }
   border: 1px solid var(--line); border-right: 0; border-radius: 8px 0 0 8px; background: var(--accent);
   color: var(--accent-ink); cursor: pointer; font-weight: 600; letter-spacing: .03em; }
 
-header { display: flex; align-items: center; gap: 6px; padding: 8px 10px; border-bottom: 1px solid var(--line);
+header { display: flex; align-items: center; gap: 4px; padding: 8px 10px; border-bottom: 1px solid var(--line);
   background: var(--card); }
-header strong { font-size: 15px; }
+header strong { font-size: 15px; margin-left: 4px; }
+header .tag { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+header button.icon { flex: 0 0 auto; padding: 3px 6px; }
+header .nav-back, header .nav-forward { font-size: 17px; color: var(--ink); }
+/* a narrow panel: the buttons matter more than the model's name */
+#panel { container-type: inline-size; }
+@container (max-width: 390px) { header .tag { display: none; } header button.icon { padding: 3px 4px; } }
+/* with the panel hidden, the two buttons sit above the tab that brings it back */
+#mini-nav { display: none; position: fixed; right: 0; bottom: calc(55% + 6px); z-index: 40; flex-direction: column; gap: 4px; }
+body.collapsed #mini-nav { display: flex; }
+#mini-nav button { padding: 7px 6px; font-size: 16px; line-height: 1; border-right: 0; border-radius: 8px 0 0 8px; }
 .spacer { flex: 1; }
 .tag { font-size: 11px; padding: 1px 7px; border-radius: 10px; background: var(--soft); color: var(--muted); }
 button { border: 1px solid var(--line); background: var(--card); border-radius: 6px; padding: 5px 10px; cursor: pointer; }

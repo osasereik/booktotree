@@ -149,11 +149,11 @@
       const doc = siteDoc();
       if (doc && !doc.getElementById("app") && !retried) { retried = true; site.src = "/"; return; }   // a page that is not the console
       try { site.contentWindow.addEventListener("keydown", onKey); site.contentWindow.addEventListener("keydown", onReloadKey, true); } catch (e) {}
-      watchSite();
+      watchSite(); watchNav();
     });
     site.src = path;
     setInterval(() => {
-      watchSite(); syncClicked();          // in case a change to the site's page went unnoticed
+      watchSite(); syncClicked(); watchNav();          // in case a change to the site's page went unnoticed
       try {
         const where = site.contentWindow.location;
         if (where.origin === location.origin && !where.pathname.startsWith("/_assistant")) localStorage.setItem(LAST_PATH, where.pathname + where.search + where.hash);
@@ -162,6 +162,35 @@
       try { dark = localStorage.getItem("b2t.reviewTheme.v1") === "dark"; } catch (e) {}
       document.documentElement.dataset.theme = dark ? "dark" : "light";
     }, 1500);
+  }
+
+  // ------------------------------------------------------ back and forward
+  // The window has no browser toolbar, so the panel carries the two buttons.
+  // They step through the pages the Review Console has shown in this window,
+  // as a browser's own buttons do. Nothing is sent to the site by them.
+  function siteNav() { try { return site.contentWindow.navigation || null; } catch (e) { return null; } }
+  function canGo(step) {
+    const nav = siteNav();
+    if (nav) return step < 0 ? nav.canGoBack : nav.canGoForward;
+    try { return step > 0 || site.contentWindow.history.length > 1; } catch (e) { return false; }
+  }
+  function go(step) {
+    if (!canGo(step)) return;
+    const nav = siteNav();
+    try {
+      if (nav) { const moved = step < 0 ? nav.back() : nav.forward(); moved.committed.catch(() => {}); moved.finished.catch(() => {}); }
+      else site.contentWindow.history.go(step);
+    } catch (e) {}
+    [120, 600].forEach((ms) => setTimeout(renderNav, ms));
+  }
+  function renderNav() {
+    document.querySelectorAll(".nav-back").forEach((b) => { b.disabled = !canGo(-1); });
+    document.querySelectorAll(".nav-forward").forEach((b) => { b.disabled = !canGo(1); });
+  }
+  function watchNav() {
+    const nav = siteNav();
+    if (nav && !nav.b2tWatched) { nav.b2tWatched = true; try { nav.addEventListener("currententrychange", () => setTimeout(renderNav, 0)); } catch (e) {} }
+    renderNav();
   }
 
   // ------------------------------------------------- the site's own timer
@@ -896,11 +925,14 @@
     const k = (e.key || "").toLowerCase();
     if (k === "a") { e.preventDefault(); if (document.body.classList.contains("collapsed")) setCollapsed(false); S.expanded = true; renderContext(); ask(); }
     if (k === "c") { e.preventDefault(); setCollapsed(!document.body.classList.contains("collapsed")); }
+    if (k === "arrowleft" || k === "arrowright") { e.preventDefault(); if (!e.repeat) go(k === "arrowleft" ? -1 : 1); }
   }
   function wire() {
     $("btn-hide").onclick = () => setCollapsed(true);
     $("reopen").onclick = () => setCollapsed(false);
     $("btn-lookup").onclick = openLookup;
+    document.querySelectorAll(".nav-back").forEach((b) => { b.onclick = () => go(-1); });
+    document.querySelectorAll(".nav-forward").forEach((b) => { b.onclick = () => go(1); });
     $("btn-history").onclick = () => ($("view-history").hidden ? openHistory() : showView("main"));
     $("hist-back").onclick = () => showView("main");
     $("hist-book").onchange = renderHistory;

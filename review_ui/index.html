@@ -13,6 +13,8 @@
   <div id="grip" title="Drag to resize the panel"></div>
   <aside id="panel" aria-label="Claude">
     <header>
+      <button id="btn-back" class="icon nav-back" title="Back: the page the Review Console showed before this one (Alt+Left). As with the site's own links, leaving a bucket before you mark it starts the site's timer for it again." disabled>&#x2190;</button>
+      <button id="btn-forward" class="icon nav-forward" title="Forward: the page you came back from (Alt+Right)" disabled>&#x2192;</button>
       <strong id="ai-name">Claude</strong>
       <span id="model-tag" class="tag" title="The model answering. Change it in Settings."></span>
       <span class="spacer"></span>
@@ -104,6 +106,10 @@
       </div>
     </section>
   </aside>
+  <div id="mini-nav">
+    <button class="nav-back" title="Back: the page the Review Console showed before this one (Alt+Left). As with the site's own links, leaving a bucket before you mark it starts the site's timer for it again." disabled>&#x2190;</button>
+    <button class="nav-forward" title="Forward: the page you came back from (Alt+Right)" disabled>&#x2192;</button>
+  </div>
   <button id="reopen" hidden title="Show the Claude panel (Alt+C)">Claude</button>
   <div id="drag-cover" hidden></div>
 </div>

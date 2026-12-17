@@ -1,0 +1,10 @@
+{
+  "model": "opus",
+  "effort": "low",
+  "split_spreads": true,
+  "panel_width": 521,
+  "auto_ask": true,
+  "auto_pages": true,
+  "assistant": "claude",
+  "gemini_model": ""
+}

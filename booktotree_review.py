@@ -44,6 +44,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SITE = (os.environ.get("BOOKTOTREE_SITE") or "http://98.88.145.239").rstrip("/")
@@ -86,6 +87,7 @@ SPREAD_RATIO = 1.25     # wider than this is two book pages side by side
 SCAN_HOSTS = (".amazonaws.com",)
 SCAN_KEEP_DAYS = 30                 # a saved page scan not used for this long is deleted
 SCAN_KEEP_BYTES = 2 * 1024 ** 3     # past this much, the scans used longest ago go first
+KEEP_ANSWER = 8 * 1024 ** 2          # the largest answer of the site's that is read as it passes
 NOTES_HEADING = "Notes for this book"
 WRONG_HEADING = "Wrong reviewer answers"
 NOTES_PER_ANSWER = 4     # notes kept from one answer
@@ -414,6 +416,16 @@ class Seen:
                     out.append(n)
             return out
 
+    def wants(self, method, path):
+        """Whether the site's answer to this request is to be read as it
+        passes through (see note_answer). The review window reads none."""
+        return False
+
+    def note_answer(self, method, path, body):
+        """The site's answer to a request `wants` asked for, as it went to
+        the window: its bytes, or None when it could not be read here. What
+        the site already sent the window need not be asked of the site again."""
+
 
 SEEN = Seen()
 
@@ -463,6 +475,21 @@ def cached(key, seconds, load):
 
 def q(text):
     return urllib.parse.quote(str(text), safe="")
+
+
+def unpacked(data, encoding):
+    """An answer's bytes without their packing, or None when they are packed
+    in a way this program cannot undo."""
+    encoding = (encoding or "").strip().lower()
+    if encoding in ("", "identity"):
+        return data
+    if encoding in ("gzip", "x-gzip", "deflate"):
+        for bits in (47, -15):
+            try:
+                return zlib.decompress(data, bits)
+            except zlib.error:
+                pass
+    return None
 
 
 def book_record(book, token, role):
@@ -2232,6 +2259,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def _forward(self):
         body = self._body()
         opened = None if self.lookup else SEEN.note_request(self.command, self.path, self.headers)
+        wanted = not self.lookup and SEEN.wants(self.command, self.path)     # read as it passes, never changed
         site = urllib.parse.urlsplit(SITE)
         headers = {}
         for name, value in self.headers.items():
@@ -2254,8 +2282,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
             resp = conn.getresponse()
         except (OSError, http.client.HTTPException) as e:
             conn.close()
+            if wanted:
+                self._noted(None)
             return self._plain(502, "The Review Console could not be reached (%s). Check your connection and reload."
                                % (getattr(e, "strerror", None) or type(e).__name__))
+        kept, size, answer = ([] if wanted and resp.status == 200 else None), 0, None
         try:
             if opened and resp.status in (200, 304):
                 SEEN.note_bucket(opened)
@@ -2285,6 +2316,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 piece = resp.read1(65536)
                 if not piece:
                     break
+                if kept is not None:
+                    kept.append(piece)
+                    size += len(piece)
+                    if size > KEEP_ANSWER:
+                        kept = None
                 if chunked:
                     self.wfile.write(b"%x\r\n" % len(piece) + piece + b"\r\n")
                 else:
@@ -2292,10 +2328,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.wfile.flush()
             if chunked:
                 self.wfile.write(b"0\r\n\r\n")
+            if kept is not None:
+                answer = unpacked(b"".join(kept), resp.getheader("Content-Encoding"))
         except (OSError, http.client.HTTPException):
             self.close_connection = True
         finally:
             conn.close()
+            if wanted:
+                self._noted(answer)
+
+    def _noted(self, answer):
+        try:
+            SEEN.note_answer(self.command, self.path, answer)
+        except Exception as e:      # reading along must never disturb what passes through
+            log("answer of %s not read: %r" % (urllib.parse.urlsplit(self.path).path, e))
 
 
 class Server(http.server.ThreadingHTTPServer):
