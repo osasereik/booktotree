@@ -477,6 +477,42 @@ def q(text):
     return urllib.parse.quote(str(text), safe="")
 
 
+SCAN_CALL = re.compile(r"/api/books/[^/]+/pages/\d+/image(?:-download)?$")
+SCAN_WAIT = 120
+
+
+def scan_moved(method, path, status, location):
+    """Where a page scan is kept, when the site answers a request for one by
+    sending the reader on to its storage. The storage hands a scan only to a
+    page at the site's own address, and in this window the site is shown from
+    this computer's address, so the browser would be refused it. The window
+    therefore fetches the scan from where the site pointed and hands that to
+    the page. Nothing else the site sends on elsewhere is followed."""
+    if method != "GET" or status not in (301, 302, 303, 307, 308) or not location:
+        return None
+    if not SCAN_CALL.match(urllib.parse.urlsplit(path).path):
+        return None
+    to = urllib.parse.urlsplit(location)
+    if to.scheme not in ("http", "https") or not to.hostname or to.netloc == urllib.parse.urlsplit(SITE).netloc:
+        return None         # an address on the site itself goes to the browser as it always did
+    return to
+
+
+def scan_from(to, asked):
+    """Asks the storage for the scan as the browser would have: without the sign-in."""
+    headers = {"User-Agent": asked.get("User-Agent") or "Mozilla/5.0", "Accept": asked.get("Accept") or "*/*"}
+    if asked.get("Range"):
+        headers["Range"] = asked.get("Range")
+    maker = http.client.HTTPSConnection if to.scheme == "https" else http.client.HTTPConnection
+    conn = maker(to.hostname, to.port, timeout=SCAN_WAIT)
+    try:
+        conn.request("GET", (to.path or "/") + ("?" + to.query if to.query else ""), headers=headers)
+        return conn, conn.getresponse()
+    except BaseException:
+        conn.close()
+        raise
+
+
 def unpacked(data, encoding):
     """An answer's bytes without their packing, or None when they are packed
     in a way this program cannot undo."""
@@ -2255,7 +2291,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 pass
         return {"book": book, "title": title, "text": "\n".join(read_notes(book))}
 
-    # -- everything else goes to the site, untouched
+    # -- everything else goes to the site, untouched (but see scan_moved)
     def _forward(self):
         body = self._body()
         opened = None if self.lookup else SEEN.note_request(self.command, self.path, self.headers)
@@ -2286,6 +2322,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self._noted(None)
             return self._plain(502, "The Review Console could not be reached (%s). Check your connection and reload."
                                % (getattr(e, "strerror", None) or type(e).__name__))
+        moved = scan_moved(self.command, self.path, resp.status, resp.getheader("Location"))
+        if moved:
+            try:
+                resp.read()
+            except (OSError, http.client.HTTPException):
+                pass
+            conn.close()
+            try:
+                conn, resp = scan_from(moved, self.headers)
+            except (OSError, http.client.HTTPException) as e:
+                log("scan not fetched from %s: %r" % (moved.netloc, e))
+                if wanted:
+                    self._noted(None)
+                return self._plain(502, "The page scan could not be fetched from where the site keeps it (%s)."
+                                   % (getattr(e, "strerror", None) or type(e).__name__))
         kept, size, answer = ([] if wanted and resp.status == 200 else None), 0, None
         try:
             if opened and resp.status in (200, 304):

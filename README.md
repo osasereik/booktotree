@@ -306,6 +306,12 @@ For a lead checking a first reviewer's work. On the site such a warning reads
   (`127.0.0.1:47651`). Everything the site's own page sends and receives goes
   through unchanged: your edits, your review marks and the site's timer are
   exactly what they would be in a browser.
+- One thing is fetched on the page's behalf: a page scan. The site answers a
+  request for a scan by pointing to its storage, and the storage hands scans
+  only to a page at the site's own address, which a page shown in this window
+  is not. So the window fetches the scan from where the site pointed and
+  gives the page that picture. It is the same picture, and nothing is sent
+  to the site that would not be sent otherwise.
 - The panel only ever reads from the site (the bucket, the warning report,
   the scans). It cannot change anything there; you act on Claude's advice
   yourself, in the site.
@@ -397,3 +403,68 @@ model you chose in the review window.
 - `tree_assistant/` (not committed) - its settings, your own tree review
   instructions (`instructions.txt`), past answers (`answers.jsonl`) and the
   earlier reviewer's wrong answers (`wrong_answers/`).
+
+# booktotree extraction review window (extraction review with Claude or Gemini beside it)
+
+A fourth app, for the first check of a book: extraction review, where you go
+through the records page by page beside the scan. It is the review window
+above looking at a page where that one looks at a bucket: the same
+pass-through, the same panel, the same assistants.
+
+## Run
+
+- `python booktotree_extract.py` (or double-click `booktotree_extract.bat`)
+- Sign in to the Review Console in the window and open a book from the
+  Extraction review tab. The window keeps its own sign-in, separate from
+  your browser and from the other two windows, and all three can be open at
+  once.
+
+It needs what the review window needs, and `booktotree_review.py` and
+`review_ui/` beside it. The first time it starts it takes the assistant and
+model you chose in the review window.
+
+## Using it
+
+- **Open a page and the panel follows.** It shows the page number, how many
+  records are on it and whether it is reviewed, and what the site flags on
+  it: dates that need checking, a parent or spouse who may be of another
+  generation, a same-sex couple, two-digit years, a person before the family
+  records begin, and comments still open.
+- **Ask about this page** with nothing ticked asks for the whole check: is
+  every person on the scan in a row, is each row what the page prints, are
+  parents and spouses linked to the right records, and can "Page review
+  done" be pressed. Ticking a flag asks about that flag.
+- The assistant is sent what the page shows: every row as it stands now
+  (with your changes, deleted rows, added rows and comments), the records on
+  other pages that these rows point at, the machine's transcript of the
+  page, the site's own help on the columns in use, and the page scans you
+  tick. Its answer names the site's own controls ("Delete", "Insert row
+  below", "Comment", "Page review done").
+- **First pass or lead pass.** The question says which one the book is in.
+  On the lead pass the panel also lists what the reviewer changed on the
+  page, so those changes are what gets checked.
+- Everything else (follow-up questions, more pages, earlier answers, your own
+  instructions, Gemini, the back and forward buttons) works as in the review
+  window.
+
+## What it does and does not do
+
+- The same rules as the review window. The site's own traffic goes through
+  unchanged on `127.0.0.1:47653`, and the panel only reads: it cannot edit a
+  row, save, mark a page, approve or reject. You press the site's buttons
+  yourself.
+- The site is slow, so the panel asks it for as little as it can. What the
+  site sends the window when a page opens (the records, the transcript, the
+  book's page list, the column help) is read as it passes through and used
+  again, instead of being asked for a second time.
+- The page scans already downloaded and the notes kept for each book are
+  shared with the other two windows. Settings, instructions and earlier
+  answers are kept apart.
+
+## Files
+
+- `booktotree_extract.py`, `booktotree_extract.bat` - the app. The panel is
+  `review_ui/`, shared with the review window.
+- `extract_assistant/` (not committed) - its settings, your own extraction
+  review instructions (`instructions.txt`) and past answers
+  (`answers.jsonl`).

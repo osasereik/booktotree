@@ -17,6 +17,8 @@ backups/
 review_assistant/
 # The tree review window: the same, kept apart
 tree_assistant/
+# The extraction review window: the same, kept apart
+extract_assistant/
 *.tmp
 
 # Python
